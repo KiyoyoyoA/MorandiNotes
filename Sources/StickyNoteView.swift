@@ -1,0 +1,1363 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+/// 单张莫兰迪磨砂便签视图（含原生平滑拖动条、边缘吸附把手、Markdown 交互清单勾选框、色系调节、置顶、语音追加）
+struct StickyNoteView: View {
+    let noteID: UUID
+    @ObservedObject var store: NotesStore
+    @ObservedObject var windowState: NoteWindowState
+    var onTogglePin: (Bool) -> Void
+    var onUndockRequested: () -> Void
+    var onDragBegan: (() -> Void)? = nil
+    var onDragMoved: ((NSPoint) -> Void)? = nil
+    var onDragEnded: ((NSPoint) -> Void)? = nil
+    var onClicked: (() -> Void)? = nil
+
+    @ObservedObject private var speech = SpeechManager.shared
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var isBodyFocused: Bool
+    @FocusState private var isTitleFocused: Bool
+    @FocusState private var focusedTaskLineID: Int?
+    @FocusState private var isNewTaskFocused: Bool
+
+    @State private var showStylePopover = false
+    @State private var showDeleteConfirm = false
+    @State private var isEditingTitle = false
+    @State private var isHoveringCard = false
+    @State private var isDropTargeted = false
+    @State private var hoveredImageID: UUID?
+    @State private var hoveredLineID: Int?
+    @State private var newTaskDraft: String = ""
+
+    private var isDark: Bool { colorScheme == .dark }
+
+    private var noteBinding: Binding<StickyNote>? {
+        guard store.notes.contains(where: { $0.id == noteID }) else { return nil }
+        return Binding(
+            get: {
+                if let i = store.notes.firstIndex(where: { $0.id == noteID }) {
+                    return store.notes[i]
+                }
+                return StickyNote()
+            },
+            set: { newValue in
+                store.updateNote(newValue)
+            }
+        )
+    }
+
+    private var currentNote: StickyNote? {
+        store.notes.first(where: { $0.id == noteID })
+    }
+
+    private var isRecordingForThisNote: Bool {
+        speech.isRecording && speech.currentTarget == .note(noteID)
+    }
+
+    var body: some View {
+        if let note = currentNote, let binding = noteBinding {
+            ZStack {
+                MorandiGlassBackground(
+                    palette: note.palette,
+                    opacityLevel: note.opacityLevel,
+                    cornerRadius: 18,
+                    dockedTabEdge: windowState.isCompactTab ? windowState.dockedEdge : .none
+                )
+
+                // 底层原生拖动与点击分离热区
+                WindowDragArea(
+                    showHandCursor: windowState.isCompactTab,
+                    onDragBegan: onDragBegan,
+                    onDragMoved: onDragMoved,
+                    onDragEnded: onDragEnded,
+                    onClicked: onClicked
+                )
+
+                if windowState.isCompactTab && (windowState.dockedEdge == .left || windowState.dockedEdge == .right) {
+                    dockedRoundedTabView(note: note)
+                        .transition(.opacity)
+                } else {
+                    expandedNoteContent(note: note, binding: binding)
+                        .transition(.opacity)
+                }
+
+                // 拖入图片时的磨砂虚线高亮提示层
+                if isDropTargeted && !windowState.isCompactTab {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(note.palette.tintColor(isDark: isDark).opacity(0.82))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(
+                                    note.palette.accentColor(isDark: isDark),
+                                    style: StrokeStyle(lineWidth: 2, dash: [6, 5])
+                                )
+                                .padding(6)
+                        )
+                        .overlay(
+                            VStack(spacing: 6) {
+                                Image(systemName: "photo.badge.plus")
+                                    .font(.system(size: 26, weight: .medium))
+                                    .foregroundStyle(note.palette.accentColor(isDark: isDark))
+                                Text("松手将图片贴入便签")
+                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(note.palette.textColor(isDark: isDark))
+                            }
+                        )
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+            .clipped()
+            .onDrop(of: [.fileURL, .image, .png, .tiff], isTargeted: $isDropTargeted) { providers in
+                handleImageDrop(providers: providers, noteID: note.id)
+            }
+            .animation(.easeOut(duration: 0.18), value: windowState.displayState)
+            .onHover { hovering in
+                isHoveringCard = hovering
+            }
+            .onChange(of: isBodyFocused) { _, _ in syncEditingState() }
+            .onChange(of: isTitleFocused) { _, focused in
+                if !focused {
+                    isEditingTitle = false
+                }
+                syncEditingState()
+            }
+            .onChange(of: focusedTaskLineID) { _, _ in syncEditingState() }
+            .onChange(of: isNewTaskFocused) { _, _ in syncEditingState() }
+            .onChange(of: showStylePopover) { _, _ in
+                windowState.isPopoverOpen = showStylePopover || showDeleteConfirm
+            }
+            .onChange(of: showDeleteConfirm) { _, _ in
+                windowState.isPopoverOpen = showStylePopover || showDeleteConfirm
+            }
+        } else {
+            Color.clear
+        }
+    }
+
+    private func syncEditingState() {
+        let editing = isBodyFocused || isTitleFocused || focusedTaskLineID != nil || isNewTaskFocused
+        if editing {
+            store.activeEditingNoteID = noteID
+        } else if store.activeEditingNoteID == noteID {
+            store.activeEditingNoteID = nil
+        }
+    }
+
+    // MARK: - 左右边缘收起后的圆方形小耳朵（常态竖条，悬停浮现标题）
+
+    @ViewBuilder
+    private func dockedRoundedTabView(note: StickyNote) -> some View {
+        let accent = note.palette.accentColor(isDark: isDark)
+        let primaryText = note.palette.textColor(isDark: isDark)
+        let secondaryText = note.palette.secondaryTextColor(isDark: isDark)
+        let isPeeking = windowState.displayState == .peekingTitle
+        let previewTitle = displayTitleForTab(note)
+
+        let verticalBar = Capsule()
+            .fill(accent)
+            .frame(width: 4, height: 20)
+            .shadow(color: accent.opacity(0.35), radius: 2)
+
+        Group {
+            if isPeeking {
+                if windowState.dockedEdge == .left {
+                    HStack(spacing: 8) {
+                        verticalBar
+                        Text(previewTitle)
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
+                        Spacer(minLength: 2)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(secondaryText.opacity(0.75))
+                    }
+                    .padding(.leading, 11)
+                    .padding(.trailing, 10)
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(secondaryText.opacity(0.75))
+                        Spacer(minLength: 2)
+                        Text(previewTitle)
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
+                        verticalBar
+                    }
+                    .padding(.leading, 10)
+                    .padding(.trailing, 11)
+                }
+            } else {
+                ZStack {
+                    verticalBar
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
+    }
+
+    private func displayTitleForTab(_ note: StickyNote) -> String {
+        let trimmed = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let firstLine = note.content
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        let cleaned = firstLine
+            .replacingOccurrences(of: "- [ ] ", with: "")
+            .replacingOccurrences(of: "- [x] ", with: "")
+            .replacingOccurrences(of: "- [X] ", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+        return cleaned.isEmpty ? "未命名便签" : cleaned
+    }
+
+    // MARK: - 展开后的便签主体
+
+    @ViewBuilder
+    private func expandedNoteContent(note: StickyNote, binding: Binding<StickyNote>) -> some View {
+        let primaryText = note.palette.textColor(isDark: isDark)
+        let secondaryText = note.palette.secondaryTextColor(isDark: isDark)
+        let accent = note.palette.accentColor(isDark: isDark)
+
+        VStack(spacing: 0) {
+            // 统一 40pt 顶部大面积抓手拖动栏（按住任意空白/标题文字直接拖动，双击改标题）
+            ZStack {
+                WindowDragArea(
+                    showHandCursor: true,
+                    onDragBegan: onDragBegan,
+                    onDragMoved: onDragMoved,
+                    onDragEnded: onDragEnded,
+                    onClicked: onClicked,
+                    onDoubleClicked: {
+                        isEditingTitle = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            isTitleFocused = true
+                        }
+                    }
+                )
+
+                VStack(spacing: 0) {
+                    // 顶部居中视觉握把指示
+                    Capsule()
+                        .fill(secondaryText.opacity(isHoveringCard ? 0.42 : 0.20))
+                        .frame(width: 34, height: 3.5)
+                        .padding(.top, 5)
+                        .allowsHitTesting(false)
+
+                    HStack(spacing: 6) {
+                        if isEditingTitle {
+                            Circle()
+                                .fill(note.palette.swatchColor)
+                                .frame(width: 9, height: 9)
+                                .overlay(
+                                    Circle().strokeBorder(Color.white.opacity(isDark ? 0.25 : 0.6), lineWidth: 0.8)
+                                )
+                            TextField("输入便签标题…", text: binding.title)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(primaryText.opacity(0.92))
+                                .focused($isTitleFocused)
+                                .onSubmit {
+                                    isEditingTitle = false
+                                    isTitleFocused = false
+                                }
+                            Spacer(minLength: 6)
+                        } else {
+                            // 左侧圆点 + 标题 + 中间空白完全透传给底部 WindowDragArea，确保 100% 一抓即拖
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(note.palette.swatchColor)
+                                    .frame(width: 9, height: 9)
+                                    .overlay(
+                                        Circle().strokeBorder(Color.white.opacity(isDark ? 0.25 : 0.6), lineWidth: 0.8)
+                                    )
+                                Text(note.title.isEmpty ? "双击命名便签" : note.title)
+                                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(note.title.isEmpty ? secondaryText.opacity(0.70) : primaryText.opacity(0.88))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 6)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .allowsHitTesting(false)
+                        }
+
+                        HStack(spacing: 4) {
+                            // 切换 Markdown 待办清单视图 / 原文模式
+                            headerIconButton(
+                                systemName: note.isChecklistMode ? "doc.plaintext" : "checklist",
+                                help: note.isChecklistMode ? "切回 Markdown 原文编辑" : "切换为待办清单勾选模式",
+                                color: note.isChecklistMode ? accent : secondaryText
+                            ) {
+                                toggleChecklistMode(note: note)
+                            }
+
+                            // 新建便签
+                            headerIconButton(
+                                systemName: "plus",
+                                help: "新建莫兰迪便签",
+                                color: secondaryText
+                            ) {
+                                let newOrigin = NSPoint(x: note.frameX + 28, y: note.frameY - 28)
+                                let created = store.createNote(near: newOrigin)
+                                AppDelegate.shared?.openWindowForNote(created, makeKey: true)
+                            }
+
+                            // 样式与莫兰迪色板
+                            headerIconButton(
+                                systemName: "paintpalette",
+                                help: "切换莫兰迪色系与磨砂通透度",
+                                color: showStylePopover ? accent : secondaryText
+                            ) {
+                                showStylePopover.toggle()
+                            }
+                            .popover(isPresented: $showStylePopover, arrowEdge: .bottom) {
+                                stylePopoverContent(note: note, binding: binding)
+                            }
+
+                            // 置顶悬浮按钮
+                            headerIconButton(
+                                systemName: note.isPinned ? "pin.fill" : "pin",
+                                help: note.isPinned ? "已置顶悬浮（点击取消）" : "设为置顶悬浮",
+                                color: note.isPinned ? accent : secondaryText
+                            ) {
+                                var updated = note
+                                updated.isPinned.toggle()
+                                store.updateNote(updated)
+                                onTogglePin(updated.isPinned)
+                            }
+
+                            // 关闭 / 删除
+                            headerIconButton(
+                                systemName: "xmark",
+                                help: "关闭删除便签",
+                                color: secondaryText
+                            ) {
+                                if note.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                                    note.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                                    note.images.isEmpty {
+                                    deleteThisNote()
+                                } else {
+                                    showDeleteConfirm = true
+                                }
+                            }
+                            .popover(isPresented: $showDeleteConfirm, arrowEdge: .bottom) {
+                                VStack(spacing: 10) {
+                                    Text("删除这张便签？")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    HStack(spacing: 8) {
+                                        Button("取消") { showDeleteConfirm = false }
+                                            .buttonStyle(.bordered)
+                                        Button("删除", role: .destructive) {
+                                            showDeleteConfirm = false
+                                            deleteThisNote()
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.red)
+                                    }
+                                }
+                                .padding(12)
+                            }
+                        }
+                        .opacity(isHoveringCard || showStylePopover || note.isPinned || note.isChecklistMode ? 1.0 : 0.65)
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.top, 3)
+                    .padding(.bottom, 7)
+                }
+            }
+            .frame(height: 40)
+
+            // 拖动接近边缘时的实时吸附预览提示条
+            if windowState.pendingSnapEdge != .none {
+                HStack(spacing: 5) {
+                    Image(systemName: "magnet")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(snapHintText(for: windowState.pendingSnapEdge))
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(accent.opacity(0.92)))
+                .padding(.bottom, 4)
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                .allowsHitTesting(false)
+            }
+
+            // 极细分割线
+            Rectangle()
+                .fill(primaryText.opacity(isDark ? 0.09 : 0.07))
+                .frame(height: 0.8)
+                .padding(.horizontal, 12)
+
+            // 正文区域：支持 Markdown 交互清单模式 & 原文编辑模式
+            if note.isChecklistMode {
+                checklistEditorView(
+                    note: note,
+                    primaryText: primaryText,
+                    secondaryText: secondaryText,
+                    accent: accent
+                )
+            } else {
+                rawMarkdownEditorView(
+                    note: note,
+                    binding: binding,
+                    primaryText: primaryText,
+                    secondaryText: secondaryText
+                )
+            }
+
+            // 已贴入的图片缩略图展示条（点击打开独立大图预览，悬停可移除）
+            if !note.images.isEmpty {
+                attachedImagesBar(
+                    note: note,
+                    primaryText: primaryText,
+                    secondaryText: secondaryText,
+                    accent: accent
+                )
+            }
+
+            // 智能提取的网址一键直达条（点击直接调用默认浏览器打开）
+            let links = NoteLinkExtractor.extractLinks(from: note.content)
+            if !links.isEmpty {
+                quickLinksBar(
+                    links: links,
+                    primaryText: primaryText,
+                    accent: accent
+                )
+            }
+
+            // 正在录音时的实时转写条
+            if isRecordingForThisNote {
+                HStack(spacing: 8) {
+                    MiniWaveformView(bars: speech.waveformBars, color: accent)
+                        .frame(width: 44, height: 16)
+                    Text(speech.liveText.isEmpty ? "正在聆听…" : speech.liveText)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(primaryText.opacity(0.88))
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(accent.opacity(isDark ? 0.16 : 0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.horizontal, 10)
+                .padding(.bottom, 4)
+            }
+
+            // 底部栏（边缘吸附恢复 / 进度状态 / 清单快捷 / 语音追加）
+            bottomActionBar(
+                note: note,
+                primaryText: primaryText,
+                secondaryText: secondaryText,
+                accent: accent
+            )
+        }
+    }
+
+    // MARK: - 原文 Markdown 编辑视图
+
+    @ViewBuilder
+    private func rawMarkdownEditorView(
+        note: StickyNote,
+        binding: Binding<StickyNote>,
+        primaryText: Color,
+        secondaryText: Color
+    ) -> some View {
+        ZStack(alignment: .topLeading) {
+            if note.content.isEmpty {
+                Text("写下你的想法，支持 `- [ ]` 待办语法，或点击右上角切换清单视图…")
+                    .font(.system(size: note.fontSize, design: .rounded))
+                    .foregroundStyle(secondaryText.opacity(0.65))
+                    .padding(.horizontal, 15)
+                    .padding(.vertical, 12)
+                    .allowsHitTesting(false)
+            }
+
+            TextEditor(text: binding.content)
+                .font(.system(size: note.fontSize, design: .rounded))
+                .foregroundStyle(primaryText)
+                .scrollContentBackground(.hidden)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .focused($isBodyFocused)
+        }
+    }
+
+    // MARK: - 交互式 Markdown 清单 / 待办勾选框视图
+
+    @ViewBuilder
+    private func checklistEditorView(
+        note: StickyNote,
+        primaryText: Color,
+        secondaryText: Color,
+        accent: Color
+    ) -> some View {
+        let lines = MarkdownChecklistHelper.parse(note.content)
+        let hasAnyTask = lines.contains { $0.isTask }
+
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                if !hasAnyTask && !note.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    HStack {
+                        Text("检测到纯文本内容")
+                            .font(.system(size: 11))
+                            .foregroundStyle(secondaryText)
+                        Spacer()
+                        Button("全部转为待办勾选框") {
+                            convertAllNonEmptyLinesToTasks(note: note)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(accent.opacity(0.14))
+                        .clipShape(Capsule())
+                    }
+                    .padding(.bottom, 4)
+                }
+
+                ForEach(lines) { line in
+                    if line.isTask {
+                        taskRowView(
+                            note: note,
+                            lines: lines,
+                            line: line,
+                            primaryText: primaryText,
+                            secondaryText: secondaryText,
+                            accent: accent
+                        )
+                    } else {
+                        plainLineRowView(
+                            note: note,
+                            lines: lines,
+                            line: line,
+                            primaryText: primaryText,
+                            secondaryText: secondaryText,
+                            accent: accent
+                        )
+                    }
+                }
+
+                // 底部快捷添加待办输入框
+                HStack(spacing: 8) {
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(accent.opacity(0.8))
+
+                    TextField("添加待办事项（回车确认）…", text: $newTaskDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: note.fontSize - 0.5, design: .rounded))
+                        .foregroundStyle(primaryText)
+                        .focused($isNewTaskFocused)
+                        .onSubmit {
+                            appendNewTaskFromDraft(note: note)
+                        }
+                }
+                .padding(.top, 4)
+                .padding(.vertical, 4)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 10)
+        }
+    }
+
+    @ViewBuilder
+    private func taskRowView(
+        note: StickyNote,
+        lines: [MarkdownNoteLine],
+        line: MarkdownNoteLine,
+        primaryText: Color,
+        secondaryText: Color,
+        accent: Color
+    ) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            // 可点击圆角复选框
+            Button {
+                var updatedLines = lines
+                if let idx = updatedLines.firstIndex(where: { $0.id == line.id }) {
+                    updatedLines[idx].isChecked.toggle()
+                    saveLines(updatedLines, to: note)
+                }
+            } label: {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                        .fill(line.isChecked ? accent : Color.clear)
+                        .frame(width: 16, height: 16)
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                        .strokeBorder(
+                            line.isChecked ? accent : secondaryText.opacity(0.55),
+                            lineWidth: 1.4
+                        )
+                        .frame(width: 16, height: 16)
+                    if line.isChecked {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 2)
+
+            // 行内可编辑待办文本（拦截换行符自动续行下一条待办）
+            TextField(
+                "待办内容…",
+                text: Binding(
+                    get: { line.text },
+                    set: { newText in
+                        if newText.contains("\n") {
+                            let parts = newText.components(separatedBy: "\n")
+                            let head = parts.first ?? ""
+                            let tail = parts.dropFirst().joined(separator: " ")
+                            var updatedLines = lines
+                            if let idx = updatedLines.firstIndex(where: { $0.id == line.id }) {
+                                updatedLines[idx].text = head
+                                let nextLine = MarkdownNoteLine(
+                                    id: idx + 1,
+                                    isTask: true,
+                                    indent: updatedLines[idx].indent,
+                                    isChecked: false,
+                                    text: tail
+                                )
+                                updatedLines.insert(nextLine, at: idx + 1)
+                                saveLines(updatedLines, to: note)
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                    focusedTaskLineID = idx + 1
+                                }
+                            }
+                        } else {
+                            var updatedLines = lines
+                            if let idx = updatedLines.firstIndex(where: { $0.id == line.id }) {
+                                updatedLines[idx].text = newText
+                                saveLines(updatedLines, to: note)
+                            }
+                        }
+                    }
+                ),
+                axis: .vertical
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: note.fontSize, design: .rounded))
+            .strikethrough(line.isChecked, color: secondaryText.opacity(0.75))
+            .foregroundStyle(line.isChecked ? secondaryText.opacity(0.65) : primaryText)
+            .focused($focusedTaskLineID, equals: line.id)
+            .onSubmit {
+                insertNewTaskAfter(lineID: line.id, in: lines, note: note)
+            }
+
+            if let lineURL = NoteLinkExtractor.firstURL(in: line.text) {
+                Button {
+                    NSWorkspace.shared.open(lineURL)
+                } label: {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(accent)
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 1)
+                .help("在浏览器中打开：\(lineURL.absoluteString)")
+            }
+
+            if hoveredLineID == line.id {
+                Button {
+                    var updatedLines = lines
+                    updatedLines.removeAll { $0.id == line.id }
+                    saveLines(updatedLines, to: note)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(secondaryText.opacity(0.75))
+                        .frame(width: 16, height: 16)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+            }
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            hoveredLineID = hovering ? line.id : (hoveredLineID == line.id ? nil : hoveredLineID)
+        }
+    }
+
+    @ViewBuilder
+    private func plainLineRowView(
+        note: StickyNote,
+        lines: [MarkdownNoteLine],
+        line: MarkdownNoteLine,
+        primaryText: Color,
+        secondaryText: Color,
+        accent: Color
+    ) -> some View {
+        let trimmed = line.text.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            Spacer().frame(height: 4)
+        } else if trimmed == "---" || trimmed == "***" {
+            Rectangle()
+                .fill(primaryText.opacity(isDark ? 0.14 : 0.12))
+                .frame(height: 1)
+                .padding(.vertical, 4)
+        } else {
+            HStack(alignment: .top, spacing: 6) {
+                let isHeading = trimmed.hasPrefix("#")
+                let displayFontSize = trimmed.hasPrefix("# ") ? note.fontSize + 2.5 :
+                    (trimmed.hasPrefix("## ") ? note.fontSize + 1.2 : note.fontSize)
+                let cleanHeading = isHeading
+                    ? String(trimmed.drop(while: { $0 == "#" || $0 == " " }))
+                    : line.text
+
+                if let lineURL = NoteLinkExtractor.firstURL(in: line.text), !isHeading {
+                    Button {
+                        NSWorkspace.shared.open(lineURL)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "link")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(line.text)
+                                .font(.system(size: note.fontSize, design: .rounded))
+                                .underline()
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+                        .foregroundStyle(accent)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击打开：\(lineURL.absoluteString)")
+                } else {
+                    Text(cleanHeading)
+                        .font(.system(
+                            size: displayFontSize,
+                            weight: isHeading ? .bold : .regular,
+                            design: .rounded
+                        ))
+                        .foregroundStyle(isHeading ? primaryText : primaryText.opacity(0.88))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if hoveredLineID == line.id && !isHeading {
+                    Button {
+                        var updatedLines = lines
+                        if let idx = updatedLines.firstIndex(where: { $0.id == line.id }) {
+                            updatedLines[idx].isTask = true
+                            updatedLines[idx].isChecked = false
+                            saveLines(updatedLines, to: note)
+                        }
+                    } label: {
+                        Image(systemName: "checkmark.square")
+                            .font(.system(size: 11))
+                            .foregroundStyle(accent)
+                    }
+                    .buttonStyle(.plain)
+                    .help("转为待办勾选框")
+                }
+            }
+            .padding(.vertical, 1)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                hoveredLineID = hovering ? line.id : (hoveredLineID == line.id ? nil : hoveredLineID)
+            }
+        }
+    }
+
+    // MARK: - 已贴入图片缩略图条与拖拽/选图处理
+
+    @ViewBuilder
+    private func attachedImagesBar(
+        note: StickyNote,
+        primaryText: Color,
+        secondaryText: Color,
+        accent: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text("图片 · \(note.images.count) 张（点击放大）")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(secondaryText.opacity(0.85))
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(note.images) { attachment in
+                        ZStack(alignment: .topTrailing) {
+                            Button {
+                                ImagePreviewWindowController.shared.show(
+                                    attachment: attachment,
+                                    palette: note.palette
+                                )
+                            } label: {
+                                ZStack(alignment: .bottomLeading) {
+                                    if let nsImg = NoteImageStore.shared.loadImage(for: attachment) {
+                                        Image(nsImage: nsImg)
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fill)
+                                            .frame(width: 82, height: 56)
+                                            .clipped()
+                                    } else {
+                                        Rectangle()
+                                            .fill(primaryText.opacity(0.08))
+                                            .frame(width: 82, height: 56)
+                                            .overlay(
+                                                Image(systemName: "photo")
+                                                    .foregroundStyle(secondaryText)
+                                            )
+                                    }
+
+                                    Text(attachment.label)
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(
+                                            LinearGradient(
+                                                colors: [.clear, Color.black.opacity(0.62)],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                        )
+                                }
+                                .frame(width: 82, height: 56)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(
+                                            hoveredImageID == attachment.id ? accent : Color.white.opacity(isDark ? 0.16 : 0.45),
+                                            lineWidth: hoveredImageID == attachment.id ? 1.4 : 0.8
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help("点击查看大图：\(attachment.label)")
+
+                            if hoveredImageID == attachment.id {
+                                Button {
+                                    store.removeImageAttachment(attachmentID: attachment.id, from: note.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 16, height: 16)
+                                        .background(Circle().fill(Color.black.opacity(0.65)))
+                                }
+                                .buttonStyle(.plain)
+                                .offset(x: -3, y: 3)
+                                .help("移除这张图片")
+                            }
+                        }
+                        .onHover { hovering in
+                            hoveredImageID = hovering ? attachment.id : (hoveredImageID == attachment.id ? nil : hoveredImageID)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 3)
+            }
+        }
+        .padding(.top, 3)
+    }
+
+    private func pickLocalImages(for targetNoteID: UUID) {
+        windowState.isPopoverOpen = true
+        let panel = NSOpenPanel()
+        panel.title = "选择要贴入便签的图片"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.png, .jpeg, .heic, .webP, .gif, .tiff, .bmp]
+
+        let response = panel.runModal()
+        windowState.isPopoverOpen = false
+        guard response == .OK else { return }
+
+        for url in panel.urls {
+            if let attachment = NoteImageStore.shared.saveImageFile(from: url) {
+                store.addImageAttachment(attachment, to: targetNoteID)
+            }
+        }
+    }
+
+    private func handleImageDrop(providers: [NSItemProvider], noteID targetNoteID: UUID) -> Bool {
+        var accepted = false
+
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    var resolvedURL: URL?
+                    if let data = item as? Data {
+                        resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                    } else if let url = item as? URL {
+                        resolvedURL = url
+                    }
+                    guard let fileURL = resolvedURL, NoteImageStore.isImageFileURL(fileURL) else { return }
+                    Task { @MainActor in
+                        if let attachment = NoteImageStore.shared.saveImageFile(from: fileURL) {
+                            store.addImageAttachment(attachment, to: targetNoteID)
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) {
+                accepted = true
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in
+                        if let attachment = NoteImageStore.shared.saveImageData(data, label: "拖入图片") {
+                            store.addImageAttachment(attachment, to: targetNoteID)
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                accepted = true
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in
+                        if let attachment = NoteImageStore.shared.saveImageData(data, label: "拖入图片") {
+                            store.addImageAttachment(attachment, to: targetNoteID)
+                        }
+                    }
+                }
+            }
+        }
+
+        return accepted
+    }
+
+    // MARK: - 网址一键直达条
+
+    @ViewBuilder
+    private func quickLinksBar(
+        links: [ExtractedNoteLink],
+        primaryText: Color,
+        accent: Color
+    ) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(links) { link in
+                    Button {
+                        NSWorkspace.shared.open(link.url)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "link")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(accent)
+                            Text(link.label)
+                                .font(.system(size: 11, weight: .medium, design: .rounded))
+                                .foregroundStyle(primaryText.opacity(0.90))
+                                .lineLimit(1)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(accent.opacity(0.8))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(accent.opacity(isDark ? 0.16 : 0.12))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(accent.opacity(isDark ? 0.28 : 0.22), lineWidth: 0.7)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("一键打开：\(link.url.absoluteString)")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - 底部工具栏
+
+    @ViewBuilder
+    private func bottomActionBar(
+        note: StickyNote,
+        primaryText: Color,
+        secondaryText: Color,
+        accent: Color
+    ) -> some View {
+        let progress = MarkdownChecklistHelper.progress(in: note.content)
+        let hasTasks = progress.total > 0
+
+        HStack(spacing: 6) {
+            if windowState.dockedEdge != .none {
+                Button {
+                    onUndockRequested()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 9.5))
+                        Text("取消吸附")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(accent.opacity(0.14))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            } else if note.isChecklistMode && hasTasks {
+                Text("\(progress.done)/\(progress.total) 已完成")
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(accent.opacity(0.12))
+                    .clipShape(Capsule())
+                    .allowsHitTesting(false)
+
+                if progress.done > 0 {
+                    Button("清理已完成") {
+                        clearCompletedTasks(note: note)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(secondaryText)
+                }
+            } else {
+                Text(formattedTime(note.updatedAt))
+                    .font(.system(size: 10.5, design: .rounded))
+                    .foregroundStyle(secondaryText.opacity(0.75))
+                    .allowsHitTesting(false)
+            }
+
+            Spacer(minLength: 4)
+
+            // 原文模式下快速插入待办行或一键转交互清单
+            if !note.isChecklistMode {
+                Button {
+                    if hasTasks {
+                        var updated = note
+                        updated.isChecklistMode = true
+                        store.updateNote(updated)
+                    } else {
+                        insertCheckboxAtEnd(note: note)
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark.square")
+                            .font(.system(size: 10.5))
+                        Text(hasTasks ? "交互勾选" : "待办")
+                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    }
+                    .foregroundStyle(secondaryText)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(primaryText.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+                .help(hasTasks ? "切换为可点击勾选的清单视图" : "插入 - [ ] 待办勾选框并进入清单模式")
+            }
+
+            // 快捷贴图按钮（也可直接 ⌘V 粘贴截图或拖入图片）
+            Button {
+                pickLocalImages(for: note.id)
+            } label: {
+                Image(systemName: "photo.badge.plus")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(secondaryText)
+                    .frame(width: 24, height: 22)
+                    .background(Capsule().fill(primaryText.opacity(0.06)))
+            }
+            .buttonStyle(.plain)
+            .help("添加本地图片（也支持直接 ⌘V 粘贴截图或拖入图片）")
+
+            // 便签内快捷语音转文字按钮
+            Button {
+                if isRecordingForThisNote {
+                    speech.stopRecording()
+                } else {
+                    speech.startRecording(target: .note(noteID)) { text in
+                        store.appendVoiceText(text, to: noteID)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isRecordingForThisNote ? "stop.circle.fill" : "mic.fill")
+                        .font(.system(size: 11))
+                    Text(isRecordingForThisNote ? "完成" : "语音记")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                }
+                .foregroundStyle(isRecordingForThisNote ? .white : accent)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule()
+                        .fill(isRecordingForThisNote ? Color.red.opacity(0.85) : accent.opacity(isDark ? 0.18 : 0.14))
+                )
+            }
+            .buttonStyle(.plain)
+            .help(note.isChecklistMode ? "语音转文字并直接添加为待办项" : "语音转文字追加到当前便签")
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 9)
+        .padding(.top, 4)
+    }
+
+    // MARK: - 清单操作辅助方法
+
+    private func toggleChecklistMode(note: StickyNote) {
+        var updated = note
+        updated.isChecklistMode.toggle()
+        if updated.isChecklistMode && updated.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated.content = "- [ ] "
+        }
+        store.updateNote(updated)
+    }
+
+    private func insertCheckboxAtEnd(note: StickyNote) {
+        var updated = note
+        let trimmed = updated.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            updated.content = "- [ ] "
+        } else {
+            updated.content += (updated.content.hasSuffix("\n") ? "" : "\n") + "- [ ] "
+        }
+        updated.isChecklistMode = true
+        store.updateNote(updated)
+    }
+
+    private func appendNewTaskFromDraft(note: StickyNote) {
+        let trimmed = newTaskDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var lines = MarkdownChecklistHelper.parse(note.content)
+        // 如果最后一行是空行或空白任务，直接替换它
+        if let last = lines.last,
+           (!last.isTask && last.text.trimmingCharacters(in: .whitespaces).isEmpty) ||
+           (last.isTask && last.text.trimmingCharacters(in: .whitespaces).isEmpty) {
+            lines[lines.count - 1] = MarkdownNoteLine(
+                id: last.id,
+                isTask: true,
+                indent: "",
+                isChecked: false,
+                text: trimmed
+            )
+        } else {
+            lines.append(MarkdownNoteLine(
+                id: (lines.last?.id ?? -1) + 1,
+                isTask: true,
+                indent: "",
+                isChecked: false,
+                text: trimmed
+            ))
+        }
+        newTaskDraft = ""
+        saveLines(lines, to: note)
+        isNewTaskFocused = true
+    }
+
+    private func insertNewTaskAfter(lineID: Int, in lines: [MarkdownNoteLine], note: StickyNote) {
+        var updatedLines = lines
+        guard let idx = updatedLines.firstIndex(where: { $0.id == lineID }) else { return }
+        let newLine = MarkdownNoteLine(
+            id: idx + 1,
+            isTask: true,
+            indent: updatedLines[idx].indent,
+            isChecked: false,
+            text: ""
+        )
+        updatedLines.insert(newLine, at: idx + 1)
+        saveLines(updatedLines, to: note)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            focusedTaskLineID = idx + 1
+        }
+    }
+
+    private func convertAllNonEmptyLinesToTasks(note: StickyNote) {
+        let lines = MarkdownChecklistHelper.parse(note.content)
+        let converted = lines.map { line -> MarkdownNoteLine in
+            let t = line.text.trimmingCharacters(in: .whitespaces)
+            if line.isTask || t.isEmpty || t.hasPrefix("#") || t == "---" {
+                return line
+            }
+            var copy = line
+            copy.isTask = true
+            copy.isChecked = false
+            return copy
+        }
+        saveLines(converted, to: note)
+    }
+
+    private func clearCompletedTasks(note: StickyNote) {
+        let lines = MarkdownChecklistHelper.parse(note.content)
+        let remaining = lines.filter { !($0.isTask && $0.isChecked) }
+        saveLines(remaining, to: note)
+    }
+
+    private func saveLines(_ lines: [MarkdownNoteLine], to note: StickyNote) {
+        var updated = note
+        updated.content = MarkdownChecklistHelper.serialize(lines)
+        store.updateNote(updated)
+    }
+
+    // MARK: - 色系与磨砂调节面板
+
+    @ViewBuilder
+    private func stylePopoverContent(note: StickyNote, binding: Binding<StickyNote>) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("莫兰迪色系")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 10) {
+                ForEach(MorandiPalette.allCases) { p in
+                    Button {
+                        var updated = note
+                        updated.palette = p
+                        store.updateNote(updated)
+                    } label: {
+                        VStack(spacing: 4) {
+                            Circle()
+                                .fill(p.swatchColor)
+                                .frame(width: 24, height: 24)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(
+                                            note.palette == p ? Color.primary : Color.white.opacity(0.5),
+                                            lineWidth: note.palette == p ? 2.2 : 1
+                                        )
+                                )
+                            Text(String(p.displayName.prefix(2)))
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help(p.displayName)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("磨砂通透度")
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Text("\(Int((1 - note.opacityLevel) * 100))% 透明")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: binding.opacityLevel, in: 0.22...0.85)
+                    .controlSize(.small)
+            }
+
+            HStack {
+                Text("文字大小")
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+                Button {
+                    var updated = note
+                    updated.fontSize = max(11, updated.fontSize - 1)
+                    store.updateNote(updated)
+                } label: {
+                    Text("A-")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Text("\(Int(note.fontSize))")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .frame(width: 24)
+
+                Button {
+                    var updated = note
+                    updated.fontSize = min(24, updated.fontSize + 1)
+                    store.updateNote(updated)
+                } label: {
+                    Text("A+")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if windowState.dockedEdge != .none {
+                Divider()
+                Button("取消当前边缘吸附") {
+                    showStylePopover = false
+                    onUndockRequested()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 248)
+    }
+
+    private func headerIconButton(
+        systemName: String,
+        help: String,
+        color: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(color)
+                .frame(width: 22, height: 22)
+                .background(
+                    Circle().fill(color.opacity(0.08))
+                )
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private func deleteThisNote() {
+        AppDelegate.shared?.closeWindowForNote(id: noteID)
+        store.deleteNote(id: noteID)
+    }
+
+    private func snapHintText(for edge: DockEdge) -> String {
+        switch edge {
+        case .left:  return "松手吸附到左边缘"
+        case .right: return "松手吸附到右边缘"
+        default:     return ""
+        }
+    }
+
+    private func formattedTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+}
+
+/// 迷你动态声波视图
+struct MiniWaveformView: View {
+    let bars: [CGFloat]
+    let color: Color
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(bars.suffix(10).enumerated()), id: \.offset) { _, val in
+                Capsule()
+                    .fill(color)
+                    .frame(width: 2.5, height: max(3, val * 16))
+            }
+        }
+        .animation(.linear(duration: 0.06), value: bars)
+    }
+}
