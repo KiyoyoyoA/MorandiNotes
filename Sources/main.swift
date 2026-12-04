@@ -7,8 +7,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     static weak var shared: AppDelegate?
 
     private let store = NotesStore.shared
+    private let clipboard = ClipboardManager.shared
     private var noteControllers: [UUID: StickyNoteWindowController] = [:]
     private var capsuleController: FlashCapsuleWindowController?
+    private var statusPanelController: StatusPanelController?
     private var statusItem: NSStatusItem?
     private var hotKeyRef: EventHotKeyRef?
     private var activeHotkeyLabel: String = "⌥Space"
@@ -19,6 +21,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         AppearanceHelper.apply(store.settings.appearanceMode)
         setupMainMenuForStandardShortcuts()
+        clipboard.startMonitoring()
+
+        self.statusPanelController = StatusPanelController(
+            store: store,
+            clipboard: clipboard,
+            menuProvider: { [weak self] in
+                self?.buildStatusMenu(compactForPopover: true) ?? NSMenu()
+            }
+        )
+
         setupStatusBarItem()
         setupGlobalHotKey()
 
@@ -36,6 +48,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        clipboard.stopMonitoring()
+        clipboard.save()
         store.saveImmediately()
         if let hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
@@ -77,7 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         capsuleController?.toggleVoiceRecording()
     }
 
-    // MARK: - 状态栏菜单
+    // MARK: - 状态栏图标与菜单（左键磨砂弹窗 · 右键完整菜单）
 
     private func setupStatusBarItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -85,29 +99,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let img = NSImage(systemSymbolName: "note.text", accessibilityDescription: "MorandiNotes")
             img?.isTemplate = true
             button.image = img
+            button.target = self
+            button.action = #selector(handleStatusBarClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
-
-        let menu = NSMenu()
-        menu.delegate = self
-        item.menu = menu
         self.statusItem = item
     }
 
+    @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isRightClick = event?.type == .rightMouseUp
+            || event?.type == .rightMouseDown
+            || (event?.modifierFlags.contains(.control) ?? false)
+
+        if isRightClick {
+            statusPanelController?.hide(recordDismissTime: false)
+            let menu = buildStatusMenu()
+            menu.delegate = self
+            statusItem?.menu = menu
+            sender.performClick(nil)
+            statusItem?.menu = nil
+        } else {
+            statusPanelController?.toggle(relativeTo: sender)
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if statusItem?.menu === menu {
+            statusItem?.menu = nil
+        }
+    }
+
+    func buildStatusMenu(compactForPopover: Bool = false) -> NSMenu {
+        let menu = NSMenu()
+        populateStatusMenu(menu, compactForPopover: compactForPopover)
+        return menu
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
+        populateStatusMenu(menu, compactForPopover: false)
+    }
+
+    private func populateStatusMenu(_ menu: NSMenu, compactForPopover: Bool) {
         menu.removeAllItems()
 
-        let newNoteItem = NSMenuItem(title: "新建莫兰迪便签", action: #selector(actionNewNote), keyEquivalent: "n")
-        newNoteItem.target = self
-        menu.addItem(newNoteItem)
+        if !compactForPopover {
+            let newNoteItem = NSMenuItem(title: "新建莫兰迪便签", action: #selector(actionNewNote), keyEquivalent: "n")
+            newNoteItem.target = self
+            menu.addItem(newNoteItem)
+        }
 
         let voiceItem = NSMenuItem(title: "闪念胶囊语音记录 (\(activeHotkeyLabel))", action: #selector(actionTriggerVoice), keyEquivalent: "")
         voiceItem.target = self
         menu.addItem(voiceItem)
 
-        let capsuleToggleTitle = (capsuleController?.panel.isVisible ?? false) ? "隐藏闪念胶囊悬浮条" : "显示闪念胶囊悬浮条"
-        let capsuleToggleItem = NSMenuItem(title: capsuleToggleTitle, action: #selector(actionToggleCapsule), keyEquivalent: "")
-        capsuleToggleItem.target = self
-        menu.addItem(capsuleToggleItem)
+        if !compactForPopover {
+            let capsuleToggleTitle = (capsuleController?.panel.isVisible ?? false) ? "隐藏闪念胶囊悬浮条" : "显示闪念胶囊悬浮条"
+            let capsuleToggleItem = NSMenuItem(title: capsuleToggleTitle, action: #selector(actionToggleCapsule), keyEquivalent: "")
+            capsuleToggleItem.target = self
+            menu.addItem(capsuleToggleItem)
+        }
 
         menu.addItem(NSMenuItem.separator())
 
@@ -143,6 +194,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        // 剪贴板保留条数子菜单
+        let limitSubmenu = NSMenu()
+        let currentLimit = clipboard.maxEntryCount
+        for limit in ClipboardManager.availableLimits {
+            let label = (limit == 80) ? "\(limit) 条（默认）" : "\(limit) 条"
+            let mi = NSMenuItem(title: label, action: #selector(actionChangeClipboardLimit(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = limit
+            mi.state = (currentLimit == limit) ? .on : .off
+            limitSubmenu.addItem(mi)
+        }
+        let limitItem = NSMenuItem(title: "剪贴板保留条数 (\(currentLimit) 条)", action: nil, keyEquivalent: "")
+        limitItem.submenu = limitSubmenu
+        menu.addItem(limitItem)
+
         // 外观日夜模式子菜单
         let appearanceSubmenu = NSMenu()
         for mode in AppAppearanceMode.allCases {
@@ -177,7 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleFlashCapsuleVoice()
     }
 
-    @objc private func actionToggleCapsule() {
+    func toggleCapsuleVisibility() {
         guard let capsuleController else { return }
         if capsuleController.panel.isVisible {
             capsuleController.hide()
@@ -187,6 +253,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             store.settings.capsuleVisible = true
         }
         store.saveImmediately()
+    }
+
+    @objc private func actionToggleCapsule() {
+        toggleCapsuleVisibility()
     }
 
     @objc private func actionExpandAllDocked() {
@@ -207,6 +277,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func actionSelectNote(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? UUID else { return }
         focusWindowForNote(id: id)
+    }
+
+    @objc private func actionChangeClipboardLimit(_ sender: NSMenuItem) {
+        guard let limit = sender.representedObject as? Int else { return }
+        store.settings.clipboardMaxCount = limit
+        store.saveImmediately()
+        clipboard.updateMaxEntryCount(limit)
     }
 
     @objc private func actionChangeAppearance(_ sender: NSMenuItem) {

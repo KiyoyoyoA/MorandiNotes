@@ -305,13 +305,42 @@ struct StickyNote: Identifiable, Codable, Equatable {
     }
 }
 
-/// 持久化配置（包括外观偏好、闪念胶囊位置、录音模式等）
+/// 持久化配置（包括外观偏好、闪念胶囊位置、录音模式、翻译语言偏好等）
 struct AppSettings: Codable {
     var appearanceMode: AppAppearanceMode = .system
     var capsuleX: Double?
     var capsuleY: Double?
     var capsuleVisible: Bool = true
     var voiceCreatesNewNote: Bool = true
+    var translationSourceLanguage: TranslationLanguage = .auto
+    var translationTargetLanguage: TranslationLanguage = .systemDefault
+    var clipboardMaxCount: Int = 80
+
+    enum CodingKeys: String, CodingKey {
+        case appearanceMode
+        case capsuleX
+        case capsuleY
+        case capsuleVisible
+        case voiceCreatesNewNote
+        case translationSourceLanguage
+        case translationTargetLanguage
+        case clipboardMaxCount
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        appearanceMode = try c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearanceMode) ?? .system
+        capsuleX = try c.decodeIfPresent(Double.self, forKey: .capsuleX)
+        capsuleY = try c.decodeIfPresent(Double.self, forKey: .capsuleY)
+        capsuleVisible = try c.decodeIfPresent(Bool.self, forKey: .capsuleVisible) ?? true
+        voiceCreatesNewNote = try c.decodeIfPresent(Bool.self, forKey: .voiceCreatesNewNote) ?? true
+        translationSourceLanguage = try c.decodeIfPresent(TranslationLanguage.self, forKey: .translationSourceLanguage) ?? .auto
+        translationTargetLanguage = try c.decodeIfPresent(TranslationLanguage.self, forKey: .translationTargetLanguage) ?? .systemDefault
+        let rawLimit = try c.decodeIfPresent(Int.self, forKey: .clipboardMaxCount) ?? 80
+        clipboardMaxCount = min(max(rawLimit, 10), 500)
+    }
 }
 
 /// 数据仓库，负责便签及设置的实时加载与保存
