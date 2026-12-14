@@ -1,5 +1,33 @@
 import AppKit
+import ApplicationServices
+import Carbon
 import Foundation
+
+/// 辅助功能权限检查与向当前光标应用发送 ⌘V 的自动粘贴助手
+enum AutoPasteHelper {
+    static var isAccessibilityTrusted: Bool {
+        AXIsProcessTrusted()
+    }
+
+    static func requestAccessibilityPermission() {
+        let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let options = [promptKey: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+    }
+
+    static func sendCommandV() {
+        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
+        let vKey = CGKeyCode(kVK_ANSI_V)
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: false) else {
+            return
+        }
+        keyDown.flags = .maskCommand
+        keyUp.flags = .maskCommand
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
+    }
+}
 
 /// 纯文字剪贴板历史条目（含普通文本与翻译记录）
 struct ClipboardEntry: Identifiable, Codable, Equatable {

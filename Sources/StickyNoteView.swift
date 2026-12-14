@@ -9,6 +9,7 @@ struct StickyNoteView: View {
     @ObservedObject var windowState: NoteWindowState
     var onTogglePin: (Bool) -> Void
     var onUndockRequested: () -> Void
+    var onTuckRequested: () -> Void
     var onDragBegan: (() -> Void)? = nil
     var onDragMoved: ((NSPoint) -> Void)? = nil
     var onDragEnded: ((NSPoint) -> Void)? = nil
@@ -229,8 +230,18 @@ struct StickyNoteView: View {
         let accent = note.palette.accentColor(isDark: isDark)
 
         VStack(spacing: 0) {
-            // 统一 40pt 顶部大面积抓手拖动栏（按住任意空白/标题文字直接拖动，双击改标题）
+            // 统一 44pt 柔雾顶带抓手拖动栏（按住任意空白/标题文字直接拖动，双击改标题）
             ZStack {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 18,
+                    bottomLeadingRadius: 0,
+                    bottomTrailingRadius: 0,
+                    topTrailingRadius: 18,
+                    style: .continuous
+                )
+                .fill(accent.opacity(isDark ? 0.12 : 0.10))
+                .allowsHitTesting(false)
+
                 WindowDragArea(
                     showHandCursor: true,
                     onDragBegan: onDragBegan,
@@ -248,7 +259,7 @@ struct StickyNoteView: View {
                 VStack(spacing: 0) {
                     // 顶部居中视觉握把指示
                     Capsule()
-                        .fill(secondaryText.opacity(isHoveringCard ? 0.42 : 0.20))
+                        .fill(secondaryText.opacity(isHoveringCard ? 0.42 : 0.22))
                         .frame(width: 34, height: 3.5)
                         .padding(.top, 5)
                         .allowsHitTesting(false)
@@ -263,8 +274,8 @@ struct StickyNoteView: View {
                                 )
                             TextField("输入便签标题…", text: binding.title)
                                 .textFieldStyle(.plain)
-                                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                                .foregroundStyle(primaryText.opacity(0.92))
+                                .font(.system(size: 14.5, weight: .semibold, design: .default))
+                                .foregroundStyle(primaryText)
                                 .focused($isTitleFocused)
                                 .onSubmit {
                                     isEditingTitle = false
@@ -273,7 +284,7 @@ struct StickyNoteView: View {
                             Spacer(minLength: 6)
                         } else {
                             // 左侧圆点 + 标题 + 中间空白完全透传给底部 WindowDragArea，确保 100% 一抓即拖
-                            HStack(spacing: 6) {
+                            HStack(spacing: 6.5) {
                                 Circle()
                                     .fill(note.palette.swatchColor)
                                     .frame(width: 9, height: 9)
@@ -281,8 +292,8 @@ struct StickyNoteView: View {
                                         Circle().strokeBorder(Color.white.opacity(isDark ? 0.25 : 0.6), lineWidth: 0.8)
                                     )
                                 Text(note.title.isEmpty ? "双击命名便签" : note.title)
-                                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(note.title.isEmpty ? secondaryText.opacity(0.70) : primaryText.opacity(0.88))
+                                    .font(.system(size: 14.5, weight: .semibold, design: .default))
+                                    .foregroundStyle(note.title.isEmpty ? secondaryText.opacity(0.68) : primaryText)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                 Spacer(minLength: 6)
@@ -371,34 +382,16 @@ struct StickyNoteView: View {
                         .opacity(isHoveringCard || showStylePopover || note.isPinned || note.isChecklistMode ? 1.0 : 0.65)
                     }
                     .padding(.horizontal, 13)
-                    .padding(.top, 3)
+                    .padding(.top, 4)
                     .padding(.bottom, 7)
                 }
             }
-            .frame(height: 40)
+            .frame(height: 44)
 
-            // 拖动接近边缘时的实时吸附预览提示条
-            if windowState.pendingSnapEdge != .none {
-                HStack(spacing: 5) {
-                    Image(systemName: "magnet")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text(snapHintText(for: windowState.pendingSnapEdge))
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(accent.opacity(0.92)))
-                .padding(.bottom, 4)
-                .transition(.opacity.combined(with: .scale(scale: 0.92)))
-                .allowsHitTesting(false)
-            }
-
-            // 极细分割线
+            // 通栏极细分割线（承接柔雾顶带与正文区）
             Rectangle()
-                .fill(primaryText.opacity(isDark ? 0.09 : 0.07))
-                .frame(height: 0.8)
-                .padding(.horizontal, 12)
+                .fill(primaryText.opacity(isDark ? 0.10 : 0.08))
+                .frame(height: 0.75)
 
             // 正文区域：支持 Markdown 交互清单模式 & 原文编辑模式
             if note.isChecklistMode {
@@ -427,14 +420,16 @@ struct StickyNoteView: View {
                 )
             }
 
-            // 智能提取的网址一键直达条（点击直接调用默认浏览器打开）
-            let links = NoteLinkExtractor.extractLinks(from: note.content)
-            if !links.isEmpty {
-                quickLinksBar(
-                    links: links,
-                    primaryText: primaryText,
-                    accent: accent
-                )
+            // 原文模式下展示网址一键直达条（清单模式正文内已支持直接点击链接，不再重复展示）
+            if !note.isChecklistMode {
+                let links = NoteLinkExtractor.extractLinks(from: note.content)
+                if !links.isEmpty {
+                    quickLinksBar(
+                        links: links,
+                        primaryText: primaryText,
+                        accent: accent
+                    )
+                }
             }
 
             // 正在录音时的实时转写条
@@ -456,7 +451,7 @@ struct StickyNoteView: View {
                 .padding(.bottom, 4)
             }
 
-            // 底部栏（边缘吸附恢复 / 进度状态 / 清单快捷 / 语音追加）
+            // 底部栏（边缘吸附恢复 / 进度状态 / 语音追加；拖动贴边时原位淡换吸附提示，零高度跳动）
             bottomActionBar(
                 note: note,
                 primaryText: primaryText,
@@ -464,6 +459,17 @@ struct StickyNoteView: View {
                 accent: accent
             )
         }
+        .overlay(alignment: windowState.pendingSnapEdge == .right ? .trailing : .leading) {
+            if windowState.pendingSnapEdge == .left || windowState.pendingSnapEdge == .right {
+                Capsule()
+                    .fill(accent.opacity(0.85))
+                    .frame(width: 3, height: 56)
+                    .padding(.horizontal, 3)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: windowState.pendingSnapEdge)
     }
 
     // MARK: - 原文 Markdown 编辑视图
@@ -478,7 +484,8 @@ struct StickyNoteView: View {
         ZStack(alignment: .topLeading) {
             if note.content.isEmpty {
                 Text("写下你的想法，支持 `- [ ]` 待办语法，或点击右上角切换清单视图…")
-                    .font(.system(size: note.fontSize, design: .rounded))
+                    .font(.system(size: note.fontSize, weight: .regular, design: .default))
+                    .lineSpacing(3.5)
                     .foregroundStyle(secondaryText.opacity(0.65))
                     .padding(.horizontal, 15)
                     .padding(.vertical, 12)
@@ -486,8 +493,9 @@ struct StickyNoteView: View {
             }
 
             TextEditor(text: binding.content)
-                .font(.system(size: note.fontSize, design: .rounded))
-                .foregroundStyle(primaryText)
+                .font(.system(size: note.fontSize, weight: .regular, design: .default))
+                .lineSpacing(3.5)
+                .foregroundStyle(primaryText.opacity(isDark ? 0.80 : 0.84))
                 .scrollContentBackground(.hidden)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -559,8 +567,8 @@ struct StickyNoteView: View {
 
                     TextField("添加待办事项（回车确认）…", text: $newTaskDraft)
                         .textFieldStyle(.plain)
-                        .font(.system(size: note.fontSize - 0.5, design: .rounded))
-                        .foregroundStyle(primaryText)
+                        .font(.system(size: note.fontSize - 0.5, weight: .regular, design: .default))
+                        .foregroundStyle(primaryText.opacity(isDark ? 0.80 : 0.84))
                         .focused($isNewTaskFocused)
                         .onSubmit {
                             appendNewTaskFromDraft(note: note)
@@ -650,9 +658,10 @@ struct StickyNoteView: View {
                 axis: .vertical
             )
             .textFieldStyle(.plain)
-            .font(.system(size: note.fontSize, design: .rounded))
+            .font(.system(size: note.fontSize, weight: .regular, design: .default))
+            .lineSpacing(3)
             .strikethrough(line.isChecked, color: secondaryText.opacity(0.75))
-            .foregroundStyle(line.isChecked ? secondaryText.opacity(0.65) : primaryText)
+            .foregroundStyle(line.isChecked ? secondaryText.opacity(0.62) : primaryText.opacity(isDark ? 0.80 : 0.84))
             .focused($focusedTaskLineID, equals: line.id)
             .onSubmit {
                 insertNewTaskAfter(lineID: line.id, in: lines, note: note)
@@ -728,7 +737,7 @@ struct StickyNoteView: View {
                             Image(systemName: "link")
                                 .font(.system(size: 10.5, weight: .semibold))
                             Text(line.text)
-                                .font(.system(size: note.fontSize, design: .rounded))
+                                .font(.system(size: note.fontSize, weight: .regular, design: .default))
                                 .underline()
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
@@ -742,10 +751,11 @@ struct StickyNoteView: View {
                     Text(cleanHeading)
                         .font(.system(
                             size: displayFontSize,
-                            weight: isHeading ? .bold : .regular,
-                            design: .rounded
+                            weight: isHeading ? .semibold : .regular,
+                            design: .default
                         ))
-                        .foregroundStyle(isHeading ? primaryText : primaryText.opacity(0.88))
+                        .lineSpacing(3)
+                        .foregroundStyle(isHeading ? primaryText : primaryText.opacity(isDark ? 0.80 : 0.84))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
@@ -954,18 +964,15 @@ struct StickyNoteView: View {
                         NSWorkspace.shared.open(link.url)
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "link")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(accent)
                             Text(link.label)
                                 .font(.system(size: 11, weight: .medium, design: .rounded))
                                 .foregroundStyle(primaryText.opacity(0.90))
                                 .lineLimit(1)
                             Image(systemName: "arrow.up.right")
                                 .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(accent.opacity(0.8))
+                                .foregroundStyle(accent.opacity(0.85))
                         }
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .background(
                             Capsule()
@@ -997,116 +1004,118 @@ struct StickyNoteView: View {
         let progress = MarkdownChecklistHelper.progress(in: note.content)
         let hasTasks = progress.total > 0
 
-        HStack(spacing: 6) {
-            if windowState.dockedEdge != .none {
-                Button {
-                    onUndockRequested()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 9.5))
-                        Text("取消吸附")
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .foregroundStyle(accent)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(accent.opacity(0.14))
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            } else if note.isChecklistMode && hasTasks {
-                Text("\(progress.done)/\(progress.total) 已完成")
-                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(accent)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(accent.opacity(0.12))
-                    .clipShape(Capsule())
-                    .allowsHitTesting(false)
+        let isShowingSnapHint = windowState.pendingSnapEdge == .left || windowState.pendingSnapEdge == .right
 
-                if progress.done > 0 {
-                    Button("清理已完成") {
-                        clearCompletedTasks(note: note)
+        ZStack {
+            HStack(spacing: 6) {
+                if windowState.dockedEdge != .none {
+                    // 一键收起到边缘小浮窗（往贴边方向指的纯图标箭头）
+                    let tuckIcon = (windowState.dockedEdge == .right)
+                        ? "arrow.right.to.line"
+                        : "arrow.left.to.line"
+                    let tuckHelp = (windowState.dockedEdge == .right)
+                        ? "收起到右边缘"
+                        : "收起到左边缘"
+
+                    Button {
+                        onTuckRequested()
+                    } label: {
+                        Image(systemName: tuckIcon)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(accent)
+                            .frame(width: 26, height: 22)
+                            .background(Capsule().fill(accent.opacity(isDark ? 0.18 : 0.14)))
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(secondaryText)
-                }
-            } else {
-                Text(formattedTime(note.updatedAt))
-                    .font(.system(size: 10.5, design: .rounded))
-                    .foregroundStyle(secondaryText.opacity(0.75))
-                    .allowsHitTesting(false)
-            }
+                    .help(tuckHelp)
 
-            Spacer(minLength: 4)
-
-            // 原文模式下快速插入待办行或一键转交互清单
-            if !note.isChecklistMode {
-                Button {
-                    if hasTasks {
-                        var updated = note
-                        updated.isChecklistMode = true
-                        store.updateNote(updated)
-                    } else {
-                        insertCheckboxAtEnd(note: note)
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "checkmark.square")
-                            .font(.system(size: 10.5))
-                        Text(hasTasks ? "交互勾选" : "待办")
+                    // 取消吸附：纯文字胶囊
+                    Button {
+                        onUndockRequested()
+                    } label: {
+                        Text("取消吸附")
                             .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                            .foregroundStyle(secondaryText)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule().fill(primaryText.opacity(0.06)))
                     }
-                    .foregroundStyle(secondaryText)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(Capsule().fill(primaryText.opacity(0.06)))
+                    .buttonStyle(.plain)
+                } else if note.isChecklistMode && hasTasks {
+                    Text("\(progress.done)/\(progress.total) 已完成")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(accent.opacity(0.12))
+                        .clipShape(Capsule())
+                        .allowsHitTesting(false)
+
+                    if progress.done > 0 {
+                        Button("清理已完成") {
+                            clearCompletedTasks(note: note)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(secondaryText)
+                    }
+                } else {
+                    Text(formattedTime(note.updatedAt))
+                        .font(.system(size: 10.5, design: .rounded))
+                        .foregroundStyle(secondaryText.opacity(0.75))
+                        .allowsHitTesting(false)
+                }
+
+                Spacer(minLength: 4)
+
+                // 快捷贴图按钮（纯图标）
+                Button {
+                    pickLocalImages(for: note.id)
+                } label: {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(secondaryText)
+                        .frame(width: 26, height: 22)
+                        .background(Capsule().fill(primaryText.opacity(0.06)))
                 }
                 .buttonStyle(.plain)
-                .help(hasTasks ? "切换为可点击勾选的清单视图" : "插入 - [ ] 待办勾选框并进入清单模式")
-            }
+                .help("添加本地图片（也支持直接 ⌘V 粘贴截图或拖入图片）")
 
-            // 快捷贴图按钮（也可直接 ⌘V 粘贴截图或拖入图片）
-            Button {
-                pickLocalImages(for: note.id)
-            } label: {
-                Image(systemName: "photo.badge.plus")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(secondaryText)
-                    .frame(width: 24, height: 22)
-                    .background(Capsule().fill(primaryText.opacity(0.06)))
-            }
-            .buttonStyle(.plain)
-            .help("添加本地图片（也支持直接 ⌘V 粘贴截图或拖入图片）")
-
-            // 便签内快捷语音转文字按钮
-            Button {
-                if isRecordingForThisNote {
-                    speech.stopRecording()
-                } else {
-                    speech.startRecording(target: .note(noteID)) { text in
-                        store.appendVoiceText(text, to: noteID)
+                // 便签内快捷语音转文字按钮（纯图标，录音时切换红色停止态）
+                Button {
+                    if isRecordingForThisNote {
+                        speech.stopRecording()
+                    } else {
+                        speech.startRecording(target: .note(noteID)) { text in
+                            store.appendVoiceText(text, to: noteID)
+                        }
                     }
+                } label: {
+                    Image(systemName: isRecordingForThisNote ? "stop.fill" : "mic.fill")
+                        .font(.system(size: isRecordingForThisNote ? 10 : 11.5, weight: .semibold))
+                        .foregroundStyle(isRecordingForThisNote ? .white : accent)
+                        .frame(width: 26, height: 22)
+                        .background(
+                            Capsule()
+                                .fill(isRecordingForThisNote ? Color.red.opacity(0.85) : accent.opacity(isDark ? 0.18 : 0.14))
+                        )
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: isRecordingForThisNote ? "stop.circle.fill" : "mic.fill")
-                        .font(.system(size: 11))
-                    Text(isRecordingForThisNote ? "完成" : "语音记")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                }
-                .foregroundStyle(isRecordingForThisNote ? .white : accent)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule()
-                        .fill(isRecordingForThisNote ? Color.red.opacity(0.85) : accent.opacity(isDark ? 0.18 : 0.14))
-                )
+                .buttonStyle(.plain)
+                .help(isRecordingForThisNote ? "停止并写入便签" : (note.isChecklistMode ? "语音转文字并添加为待办项" : "语音转文字追加到当前便签"))
             }
-            .buttonStyle(.plain)
-            .help(note.isChecklistMode ? "语音转文字并直接添加为待办项" : "语音转文字追加到当前便签")
+            .opacity(isShowingSnapHint ? 0 : 1)
+
+            // 拖动接近边缘时在底栏原位淡入吸附提示，不挤压顶栏与正文
+            if isShowingSnapHint {
+                Text(snapHintText(for: windowState.pendingSnapEdge))
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(isDark ? Color(red: 0.11, green: 0.16, blue: 0.21) : .white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 22)
+                    .background(Capsule().fill(accent))
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                    .allowsHitTesting(false)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 9)
@@ -1121,18 +1130,6 @@ struct StickyNoteView: View {
         if updated.isChecklistMode && updated.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             updated.content = "- [ ] "
         }
-        store.updateNote(updated)
-    }
-
-    private func insertCheckboxAtEnd(note: StickyNote) {
-        var updated = note
-        let trimmed = updated.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            updated.content = "- [ ] "
-        } else {
-            updated.content += (updated.content.hasSuffix("\n") ? "" : "\n") + "- [ ] "
-        }
-        updated.isChecklistMode = true
         store.updateNote(updated)
     }
 
@@ -1287,16 +1284,6 @@ struct StickyNoteView: View {
                 } label: {
                     Text("A+")
                         .font(.system(size: 11, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            if windowState.dockedEdge != .none {
-                Divider()
-                Button("取消当前边缘吸附") {
-                    showStylePopover = false
-                    onUndockRequested()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

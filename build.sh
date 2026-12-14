@@ -113,6 +113,7 @@ swiftc \
     -framework AVFoundation \
     -framework Speech \
     -framework Carbon \
+    -framework ApplicationServices \
     "$ROOT_DIR/Sources/"*.swift \
     -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 

@@ -348,25 +348,21 @@ struct FlashCapsuleView: View {
                     .controlSize(.small)
                 }
             } else {
-                // 顶部录音状态与声波
+                // 顶部录音状态指示灯与声波（提交与取消统一收口至底部操作栏）
                 HStack(spacing: 10) {
-                    Button {
-                        speech.stopRecording()
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(accentColor.opacity(0.24))
-                                .frame(width: 34, height: 34)
-                                .scaleEffect(pulseScale)
-                            Circle()
-                                .fill(accentColor)
-                                .frame(width: 26, height: 26)
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
-                        }
+                    ZStack {
+                        Circle()
+                            .fill(accentColor.opacity(0.24))
+                            .frame(width: 34, height: 34)
+                            .scaleEffect(pulseScale)
+                        Circle()
+                            .fill(accentColor)
+                            .frame(width: 26, height: 26)
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white)
                     }
-                    .buttonStyle(.plain)
+                    .allowsHitTesting(false)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(speech.statusHint.isEmpty ? "正在聆听…" : speech.statusHint)

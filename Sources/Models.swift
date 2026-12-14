@@ -315,6 +315,7 @@ struct AppSettings: Codable {
     var translationSourceLanguage: TranslationLanguage = .auto
     var translationTargetLanguage: TranslationLanguage = .systemDefault
     var clipboardMaxCount: Int = 80
+    var clipboardAutoPaste: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case appearanceMode
@@ -325,6 +326,7 @@ struct AppSettings: Codable {
         case translationSourceLanguage
         case translationTargetLanguage
         case clipboardMaxCount
+        case clipboardAutoPaste
     }
 
     init() {}
@@ -340,6 +342,7 @@ struct AppSettings: Codable {
         translationTargetLanguage = try c.decodeIfPresent(TranslationLanguage.self, forKey: .translationTargetLanguage) ?? .systemDefault
         let rawLimit = try c.decodeIfPresent(Int.self, forKey: .clipboardMaxCount) ?? 80
         clipboardMaxCount = min(max(rawLimit, 10), 500)
+        clipboardAutoPaste = try c.decodeIfPresent(Bool.self, forKey: .clipboardAutoPaste) ?? false
     }
 }
 

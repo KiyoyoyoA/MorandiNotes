@@ -87,6 +87,7 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
     private var isPinnedPreference: Bool
     private var collapseWorkItem: DispatchWorkItem?
     private var hoverPeekWorkItem: DispatchWorkItem?
+    private var suppressPeekUntil: Date = .distantPast
 
     /// 吸附后圆方形小耳朵尺寸
     private let tabWidth: CGFloat = 28
@@ -151,6 +152,9 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
             },
             onUndockRequested: { [weak self] in
                 self?.undockToCenterIfNeeded()
+            },
+            onTuckRequested: { [weak self] in
+                self?.tuckToEdgeManually()
             },
             onDragBegan: { [weak self] in
                 self?.handleDragBegan()
@@ -242,6 +246,21 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         refreshWindowLevel()
         animateFrame(target)
         persistNoteGeometry(rect: target, dockedEdge: .none)
+    }
+
+    /// 手动点击收起箭头，强制结束输入焦点并立即缩回边缘小浮窗
+    func tuckToEdgeManually() {
+        let edge = windowState.dockedEdge
+        guard edge == .left || edge == .right else { return }
+        collapseWorkItem?.cancel()
+        hoverPeekWorkItem?.cancel()
+        suppressPeekUntil = Date().addingTimeInterval(0.45)
+
+        panel.makeFirstResponder(nil)
+        if store?.activeEditingNoteID == noteID {
+            store?.activeEditingNoteID = nil
+        }
+        tuckToEdge(edge, animated: true)
     }
 
     // MARK: - 点击 & 拖动统一入口
@@ -432,6 +451,7 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         collapseWorkItem?.cancel()
 
         guard windowState.dockedEdge != .none, windowState.displayState == .tucked, !isDragging else { return }
+        if Date() < suppressPeekUntil { return }
         if (NSEvent.pressedMouseButtons & 1) != 0 { return }
 
         hoverPeekWorkItem?.cancel()

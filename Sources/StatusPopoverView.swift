@@ -20,12 +20,18 @@ final class StatusPopoverPanel: NSPanel {
 final class StatusPanelController: NSObject, NSWindowDelegate {
     let panel: StatusPopoverPanel
     private let viewModel: StatusPopoverViewModel
+    private let store: NotesStore
+    private let clipboard: ClipboardManager
     private let menuProvider: () -> NSMenu
 
     private var globalMouseMonitor: Any?
     private var localKeyMonitor: Any?
     private var isContextMenuOpen = false
     private var lastDismissedAt: Date?
+    private var lastExternalApp: NSRunningApplication?
+    private weak var lastInternalWindow: NSWindow?
+    private var wasInternalAppActiveBeforeShow: Bool = false
+    private nonisolated(unsafe) var workspaceActivationObserver: NSObjectProtocol?
 
     private var isPinned: Bool = false {
         didSet {
@@ -34,13 +40,15 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
     }
     private var hasUserDraggedWhilePinned: Bool = false
 
-    private let panelSize = NSSize(width: 396, height: 552)
+    private let panelSize = NSSize(width: 396, height: 572)
 
     init(
         store: NotesStore,
         clipboard: ClipboardManager,
         menuProvider: @escaping () -> NSMenu
     ) {
+        self.store = store
+        self.clipboard = clipboard
         self.menuProvider = menuProvider
         self.viewModel = StatusPopoverViewModel(store: store, clipboard: clipboard)
 
@@ -95,6 +103,12 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
             onRequestDismiss: { [weak self] in
                 guard let self, !self.isPinned else { return }
                 self.hide(recordDismissTime: false)
+            },
+            onSelectClipboardEntry: { [weak self] entry in
+                self?.handleSelectClipboardEntry(entry)
+            },
+            onToggleAutoPaste: { [weak self] enabled in
+                self?.handleToggleAutoPaste(enabled)
             }
         )
 
@@ -102,6 +116,31 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
         hosting.frame = NSRect(origin: .zero, size: panelSize)
         hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting
+
+        // 持续追踪最近一个非本 App 的活跃应用，保证图钉固定状态下也能准确贴回光标处
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            self.lastExternalApp = front
+        }
+        self.workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            let myBundleID = Bundle.main.bundleIdentifier
+            Task { @MainActor in
+                if app.bundleIdentifier != myBundleID {
+                    self?.lastExternalApp = app
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let observer = workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
     }
 
     var isVisible: Bool {
@@ -122,6 +161,19 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
     }
 
     func show(relativeTo button: NSStatusBarButton) {
+        // 在激活本 App 之前，记录此前拥有光标焦点的应用或便签窗口
+        let currentFront = NSWorkspace.shared.frontmostApplication
+        if let currentFront, currentFront.bundleIdentifier != Bundle.main.bundleIdentifier {
+            lastExternalApp = currentFront
+            wasInternalAppActiveBeforeShow = false
+            lastInternalWindow = nil
+        } else {
+            wasInternalAppActiveBeforeShow = true
+            if let keyWin = NSApp.keyWindow, keyWin !== panel {
+                lastInternalWindow = keyWin
+            }
+        }
+
         lastDismissedAt = nil
         isPinned = false
         hasUserDraggedWhilePinned = false
@@ -152,6 +204,77 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
 
     private func togglePinned() {
         isPinned.toggle()
+    }
+
+    private func handleToggleAutoPaste(_ enabled: Bool) {
+        store.settings.clipboardAutoPaste = enabled
+        store.saveImmediately()
+
+        if enabled {
+            if AutoPasteHelper.isAccessibilityTrusted {
+                viewModel.showTopHint("已开启默认粘贴")
+            } else {
+                viewModel.showTopHint("请在辅助功能中勾选本应用")
+                AutoPasteHelper.requestAccessibilityPermission()
+            }
+        } else {
+            viewModel.showTopHint("已改为点击复制")
+        }
+    }
+
+    private func handleSelectClipboardEntry(_ entry: ClipboardEntry) {
+        let targetText = entry.isTranslation ? (entry.translatedText ?? entry.text) : entry.text
+        clipboard.copyToPasteboard(targetText, promoteEntryID: entry.id)
+
+        guard store.settings.clipboardAutoPaste else {
+            viewModel.markEntryActionFeedback(entry.id, label: "已复制")
+            viewModel.showTopHint("已复制")
+            return
+        }
+
+        // 1) 若打开弹窗前光标正停在莫兰迪便签内，直接交回焦点并粘贴（无需辅助功能权限）
+        if wasInternalAppActiveBeforeShow,
+           let targetWindow = lastInternalWindow,
+           targetWindow.isVisible {
+            viewModel.markEntryActionFeedback(entry.id, label: "已粘贴")
+            if !isPinned {
+                hide(recordDismissTime: false)
+            } else {
+                viewModel.showTopHint("已粘贴")
+            }
+            targetWindow.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+            }
+            return
+        }
+
+        // 2) 目标为外部应用：未授辅助功能权限时安全兜底为已复制并弹窗引导
+        guard AutoPasteHelper.isAccessibilityTrusted else {
+            viewModel.markEntryActionFeedback(entry.id, label: "已复制")
+            viewModel.showTopHint("已复制 · 需开启辅助功能权限")
+            AutoPasteHelper.requestAccessibilityPermission()
+            return
+        }
+
+        let targetApp = lastExternalApp
+        viewModel.markEntryActionFeedback(entry.id, label: "已粘贴")
+        if !isPinned {
+            hide(recordDismissTime: false)
+        } else {
+            viewModel.showTopHint("已粘贴")
+        }
+
+        if let app = targetApp, !app.isTerminated {
+            app.activate()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                AutoPasteHelper.sendCommandV()
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                AutoPasteHelper.sendCommandV()
+            }
+        }
     }
 
     // MARK: - 定位与失焦监听
@@ -300,6 +423,7 @@ final class StatusPopoverViewModel: ObservableObject {
     @Published var isPinned: Bool = false
     @Published var copiedResultBanner: Bool = false
     @Published var copiedEntryID: UUID?
+    @Published var copiedEntryBadgeText: String = "已复制"
     @Published var topStatusHint: String?
     @Published var confirmClearUnpinned: Bool = false
     @Published var focusToken: Int = 0
@@ -434,17 +558,15 @@ final class StatusPopoverViewModel: ObservableObject {
         }
     }
 
-    func copyHistoryEntry(_ entry: ClipboardEntry) {
-        let target = entry.isTranslation ? (entry.translatedText ?? entry.text) : entry.text
-        clipboard.copyToPasteboard(target, promoteEntryID: entry.id)
-        copiedEntryID = entry.id
-        showTopHint("已复制")
+    func markEntryActionFeedback(_ entryID: UUID, label: String) {
+        copiedEntryID = entryID
+        copiedEntryBadgeText = label
 
         copiedEntryResetTask?.cancel()
         copiedEntryResetTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled else { return }
-            if self?.copiedEntryID == entry.id {
+            if self?.copiedEntryID == entryID {
                 self?.copiedEntryID = nil
             }
         }
@@ -613,6 +735,8 @@ struct StatusPopoverView: View {
     var onRequestSourceLanguageMenu: (NSRect) -> Void
     var onRequestTargetLanguageMenu: (NSRect) -> Void
     var onRequestDismiss: () -> Void
+    var onSelectClipboardEntry: (ClipboardEntry) -> Void
+    var onToggleAutoPaste: (Bool) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var moreButtonFrame: NSRect = .zero
@@ -660,13 +784,14 @@ struct StatusPopoverView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 11)
         }
-        .frame(width: 396, height: 552)
+        .frame(width: 396, height: 572)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: viewModel.translationResult != nil)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: viewModel.translationError != nil)
         .animation(.easeOut(duration: 0.16), value: viewModel.topStatusHint != nil)
         .animation(.easeOut(duration: 0.15), value: viewModel.isPinned)
         .animation(.easeOut(duration: 0.15), value: store.settings.capsuleVisible)
+        .animation(.easeOut(duration: 0.15), value: store.settings.clipboardAutoPaste)
     }
 
     // MARK: - 顶栏
@@ -693,7 +818,7 @@ struct StatusPopoverView: View {
                             .foregroundStyle(accentColor)
                     }
 
-                    Text("速译 · 剪贴板")
+                    Text("速译")
                         .font(.system(size: 13.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(primaryText)
 
@@ -1006,39 +1131,33 @@ struct StatusPopoverView: View {
             }
             .frame(minHeight: 22, maxHeight: 86)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                // 复制译文：纯图标
                 Button {
                     viewModel.copyTranslatedOutput()
                 } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: viewModel.copiedResultBanner ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(viewModel.copiedResultBanner ? "已复制" : "复制译文")
-                            .font(.system(size: 11, weight: .medium, design: .rounded))
-                    }
-                    .foregroundStyle(accentColor)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(accentColor.opacity(isDark ? 0.20 : 0.13))
-                    .clipShape(Capsule())
+                    Image(systemName: viewModel.copiedResultBanner ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(accentColor)
+                        .frame(width: 26, height: 22)
+                        .background(accentColor.opacity(isDark ? 0.20 : 0.13))
+                        .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .help(viewModel.copiedResultBanner ? "已复制译文" : "复制译文")
 
+                // 存为便签：纯文字
                 Button {
                     let noteBody = "\(result.sourceText)\n\n— 译文 —\n\(result.translatedText)"
                     onRequestNewNote("速译笔记", noteBody, .mistBlue)
                 } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "note.text.badge.plus")
-                            .font(.system(size: 10, weight: .medium))
-                        Text("存为便签")
-                            .font(.system(size: 11, weight: .medium, design: .rounded))
-                    }
-                    .foregroundStyle(primaryText.opacity(0.84))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(surfaceFill(strong: false))
-                    .clipShape(Capsule())
+                    Text("存为便签")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(primaryText.opacity(0.86))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(surfaceFill(strong: false))
+                        .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
 
@@ -1068,8 +1187,9 @@ struct StatusPopoverView: View {
     // MARK: - 下半区：纯文字剪贴板历史
 
     private var clipboardSection: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(spacing: 7) {
+            // 第一行：剪贴板标题 + 计数 | 默认粘贴开关 + 清空
+            HStack(spacing: 8) {
                 HStack(spacing: 4) {
                     Text("剪贴板")
                         .font(.system(size: 12.5, weight: .semibold, design: .rounded))
@@ -1084,35 +1204,40 @@ struct StatusPopoverView: View {
                         .clipShape(Capsule())
                 }
 
-                // 紧凑圆角搜索框
-                HStack(spacing: 4) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(secondaryText.opacity(0.75))
+                Spacer(minLength: 4)
 
-                    TextField("搜索历史…", text: $viewModel.searchText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11.5, design: .rounded))
-                        .foregroundStyle(primaryText)
+                // 默认粘贴紧凑开关（点击条目直接粘贴到当前光标处）
+                Button {
+                    onToggleAutoPaste(!store.settings.clipboardAutoPaste)
+                } label: {
+                    let isOn = store.settings.clipboardAutoPaste
+                    HStack(spacing: 5) {
+                        Text("默认粘贴")
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(isOn ? primaryText.opacity(0.92) : secondaryText)
 
-                    if !viewModel.searchText.isEmpty {
-                        Button {
-                            viewModel.searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(secondaryText.opacity(0.7))
+                        ZStack(alignment: isOn ? .trailing : .leading) {
+                            Capsule()
+                                .fill(isOn ? accentColor : surfaceFill(strong: true))
+                                .frame(width: 28, height: 16)
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(
+                                            isOn ? accentColor.opacity(0.35) : hairlineBorderColor,
+                                            lineWidth: 0.75
+                                        )
+                                )
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 12, height: 12)
+                                .shadow(color: Color.black.opacity(0.22), radius: 1.5, y: 0.5)
+                                .padding(2)
                         }
-                        .buttonStyle(.plain)
                     }
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(surfaceFill(strong: true))
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule().strokeBorder(hairlineBorderColor, lineWidth: 0.75)
-                )
+                .buttonStyle(.plain)
+                .help(store.settings.clipboardAutoPaste ? "已开启：点击剪贴板条目直接粘贴到当前光标处" : "开启后点击剪贴板条目直接粘贴到当前光标处")
 
                 if hasUnpinnedEntries {
                     Button {
@@ -1122,7 +1247,7 @@ struct StatusPopoverView: View {
                             .font(.system(size: 11, weight: .medium, design: .rounded))
                             .foregroundStyle(viewModel.confirmClearUnpinned ? roseAccent : secondaryText)
                             .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 3)
                             .background(
                                 Capsule().fill(
                                     viewModel.confirmClearUnpinned
@@ -1135,6 +1260,36 @@ struct StatusPopoverView: View {
                     .help("清空所有未置顶的剪贴板记录")
                 }
             }
+
+            // 第二行：通栏圆角搜索框
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(secondaryText.opacity(0.75))
+
+                TextField("搜索历史…", text: $viewModel.searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5, design: .rounded))
+                    .foregroundStyle(primaryText)
+
+                if !viewModel.searchText.isEmpty {
+                    Button {
+                        viewModel.searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(secondaryText.opacity(0.7))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
+            .background(surfaceFill(strong: true))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().strokeBorder(hairlineBorderColor, lineWidth: 0.75)
+            )
 
             if filteredEntries.isEmpty {
                 emptyHistoryView
@@ -1150,11 +1305,12 @@ struct StatusPopoverView: View {
                                 secondaryText: secondaryText,
                                 accentColor: accentColor,
                                 roseAccent: roseAccent,
-                                isJustCopied: viewModel.copiedEntryID == entry.id,
+                                isJustActioned: viewModel.copiedEntryID == entry.id,
+                                actionBadgeText: viewModel.copiedEntryBadgeText,
                                 forceShowActions: viewModel.previewExpandedEntryID == entry.id,
                                 sourceIcon: clipboard.appIcon(for: entry.sourceBundleID),
-                                onCopy: {
-                                    viewModel.copyHistoryEntry(entry)
+                                onSelect: {
+                                    onSelectClipboardEntry(entry)
                                 },
                                 onTranslate: {
                                     viewModel.translateFromHistory(entry)
@@ -1227,17 +1383,19 @@ private struct ClipboardEntryRow: View {
     let secondaryText: Color
     let accentColor: Color
     let roseAccent: Color
-    let isJustCopied: Bool
+    let isJustActioned: Bool
+    let actionBadgeText: String
     let forceShowActions: Bool
     let sourceIcon: NSImage?
 
-    let onCopy: () -> Void
+    let onSelect: () -> Void
     let onTranslate: () -> Void
     let onCreateNote: () -> Void
     let onTogglePin: () -> Void
     let onDelete: () -> Void
 
     @State private var isHovering = false
+    @State private var isHoveringDelete = false
 
     private var showActionBar: Bool {
         isHovering || forceShowActions
@@ -1245,65 +1403,88 @@ private struct ClipboardEntryRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 9) {
-                leadingBadge
+            HStack(alignment: .center, spacing: 6) {
+                HStack(alignment: .top, spacing: 9) {
+                    leadingBadge
 
-                VStack(alignment: .leading, spacing: 2.5) {
-                    Text(entry.text)
-                        .font(.system(size: 12, weight: .regular, design: .rounded))
-                        .foregroundStyle(primaryText)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text(entry.text)
+                            .font(.system(size: 12, weight: .regular, design: .rounded))
+                            .foregroundStyle(primaryText)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
 
-                    if entry.isTranslation, let translated = entry.translatedText {
-                        Text(translated)
-                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                            .foregroundStyle(accentColor)
-                            .lineLimit(1)
-                    }
-
-                    HStack(spacing: 4) {
-                        if entry.isPinned {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 9))
+                        if entry.isTranslation, let translated = entry.translatedText {
+                            Text(translated)
+                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
                                 .foregroundStyle(accentColor)
-                        }
-                        Text(Self.relativeTimeText(from: entry.createdAt, now: now))
-                        Text("·")
-                        Text("\(entry.charCount) 字符")
-                        if entry.isTranslation {
-                            Text("·")
-                            Text("翻译")
-                                .foregroundStyle(accentColor.opacity(0.9))
-                        } else if let appName = entry.sourceAppName, !appName.isEmpty {
-                            Text("·")
-                            Text(appName)
                                 .lineLimit(1)
                         }
 
-                        Spacer(minLength: 4)
+                        HStack(spacing: 4) {
+                            if entry.isPinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(accentColor)
+                            }
+                            Text(Self.relativeTimeText(from: entry.createdAt, now: now))
+                            Text("·")
+                            Text("\(entry.charCount) 字符")
+                            if entry.isTranslation {
+                                Text("·")
+                                Text("翻译")
+                                    .foregroundStyle(accentColor.opacity(0.9))
+                            } else if let appName = entry.sourceAppName, !appName.isEmpty {
+                                Text("·")
+                                Text(appName)
+                                    .lineLimit(1)
+                            }
 
-                        if isJustCopied {
-                            Text("已复制")
-                                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                                .foregroundStyle(accentColor)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(accentColor.opacity(isDark ? 0.24 : 0.16))
-                                .clipShape(Capsule())
+                            Spacer(minLength: 4)
+
+                            if isJustActioned {
+                                Text(actionBadgeText)
+                                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(accentColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(accentColor.opacity(isDark ? 0.24 : 0.16))
+                                    .clipShape(Capsule())
+                            }
                         }
+                        .font(.system(size: 10, design: .rounded))
+                        .foregroundStyle(secondaryText.opacity(0.82))
                     }
-                    .font(.system(size: 10, design: .rounded))
-                    .foregroundStyle(secondaryText.opacity(0.82))
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onSelect()
+                }
+
+                // 右侧常驻直接删除按钮（无需等悬停展开）
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(isHoveringDelete ? roseAccent : secondaryText.opacity(isHovering ? 0.72 : 0.45))
+                        .frame(width: 24, height: 24)
+                        .background(
+                            Circle().fill(
+                                isHoveringDelete
+                                    ? roseAccent.opacity(isDark ? 0.22 : 0.14)
+                                    : Color.clear
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("删除此条")
+                .onHover { hovering in
+                    isHoveringDelete = hovering
+                }
             }
-            .padding(.horizontal, 9)
+            .padding(.leading, 9)
+            .padding(.trailing, 6)
             .padding(.vertical, 8)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                onCopy()
-            }
 
             if showActionBar {
                 Rectangle()
@@ -1363,72 +1544,62 @@ private struct ClipboardEntryRow: View {
 
     private var bottomActionBar: some View {
         HStack(spacing: 6) {
-            bottomActionButton(
-                leadingText: "译",
+            bottomTextButton(
                 label: "翻译",
                 tint: accentColor,
                 action: onTranslate
             )
 
-            bottomActionButton(
-                systemName: "note.text.badge.plus",
+            bottomTextButton(
                 label: "存便签",
                 tint: primaryText,
                 action: onCreateNote
             )
 
-            bottomActionButton(
-                systemName: entry.isPinned ? "pin.slash" : "pin",
-                label: entry.isPinned ? "取消" : "置顶",
-                tint: entry.isPinned ? accentColor : primaryText,
-                action: onTogglePin
-            )
-
             Spacer(minLength: 4)
 
-            bottomActionButton(
-                systemName: "trash",
-                label: "删除",
-                tint: roseAccent,
-                action: onDelete
-            )
+            // 置顶：纯图标
+            Button(action: onTogglePin) {
+                Image(systemName: entry.isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(entry.isPinned ? accentColor : secondaryText)
+                    .frame(width: 24, height: 22)
+                    .background(
+                        Capsule().fill(
+                            entry.isPinned
+                                ? accentColor.opacity(isDark ? 0.18 : 0.13)
+                                : primaryText.opacity(isDark ? 0.08 : 0.06)
+                        )
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(entry.isPinned ? "取消置顶" : "置顶此条")
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
     }
 
-    private func bottomActionButton(
-        leadingText: String? = nil,
-        systemName: String? = nil,
+    private func bottomTextButton(
         label: String,
         tint: Color,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 3.5) {
-                if let leadingText {
-                    Text(leadingText)
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                } else if let systemName {
-                    Image(systemName: systemName)
-                        .font(.system(size: 10, weight: .medium))
-                }
-                Text(label)
-                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
-            }
-            .foregroundStyle(tint.opacity(0.92))
-            .padding(.horizontal, 7.5)
-            .padding(.vertical, 3.5)
-            .background(tint.opacity(isDark ? 0.14 : 0.10))
-            .clipShape(Capsule())
-            .fixedSize(horizontal: true, vertical: false)
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                .foregroundStyle(tint.opacity(0.92))
+                .padding(.horizontal, 8.5)
+                .padding(.vertical, 3.5)
+                .background(tint.opacity(isDark ? 0.14 : 0.10))
+                .clipShape(Capsule())
+                .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
     }
 
     private var cardBackground: Color {
-        if isJustCopied {
+        if isJustActioned {
             return accentColor.opacity(isDark ? 0.18 : 0.12)
         }
         if showActionBar {
