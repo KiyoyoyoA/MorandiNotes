@@ -116,6 +116,7 @@ swiftc \
     -framework AppKit \
     -framework SwiftUI \
     -framework AVFoundation \
+    -framework NaturalLanguage \
     -framework Speech \
     -framework Carbon \
     -framework ApplicationServices \

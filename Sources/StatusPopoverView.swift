@@ -1,4 +1,6 @@
 import AppKit
+import AVFoundation
+import NaturalLanguage
 import SwiftUI
 
 // MARK: - 菜单栏磨砂弹窗控制器
@@ -62,7 +64,7 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isFloatingPanel = true
-        panel.level = .statusBar
+        panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.worksWhenModal = true
         panel.collectionBehavior = [.moveToActiveSpace, .transient]
@@ -408,6 +410,67 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
     }
 }
 
+// MARK: - 速译文本原生朗读器
+
+private enum SpeechRole: Equatable {
+    case source
+    case target
+}
+
+@MainActor
+private final class TranslationSpeechPlayer: NSObject, AVSpeechSynthesizerDelegate {
+    private let synthesizer = AVSpeechSynthesizer()
+    var onFinished: (() -> Void)?
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    func stop() {
+        if synthesizer.isSpeaking || synthesizer.isPaused {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+    }
+
+    func speak(_ text: String, languageCode: String) {
+        stop()
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            onFinished?()
+            return
+        }
+        let utterance = AVSpeechUtterance(string: cleaned)
+        utterance.voice = Self.bestVoice(for: languageCode)
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.94
+        synthesizer.speak(utterance)
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.onFinished?()
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.onFinished?()
+        }
+    }
+
+    private static func bestVoice(for bcp47: String) -> AVSpeechSynthesisVoice? {
+        let lower = bcp47.lowercased()
+        let prefix = String(lower.split(separator: "-").first ?? Substring(lower))
+        let all = AVSpeechSynthesisVoice.speechVoices()
+        let exact = all.filter { $0.language.lowercased() == lower }
+        let matched = exact.isEmpty ? all.filter { $0.language.lowercased().hasPrefix(prefix) } : exact
+        if let best = matched.max(by: { $0.quality.rawValue < $1.quality.rawValue }) {
+            return best
+        }
+        return AVSpeechSynthesisVoice(language: bcp47)
+    }
+}
+
 // MARK: - 弹窗状态管理
 
 @MainActor
@@ -419,6 +482,7 @@ final class StatusPopoverViewModel: ObservableObject {
     @Published var translationResult: TranslationResult?
     @Published var translationError: String?
     @Published var searchText: String = ""
+    @Published fileprivate var speakingRole: SpeechRole?
 
     @Published var isPinned: Bool = false
     @Published var copiedResultBanner: Bool = false
@@ -432,6 +496,7 @@ final class StatusPopoverViewModel: ObservableObject {
 
     private let store: NotesStore
     private let clipboard: ClipboardManager
+    private let speechPlayer = TranslationSpeechPlayer()
     private var translateTask: Task<Void, Never>?
     private var copiedEntryResetTask: Task<Void, Never>?
     private var copiedResultResetTask: Task<Void, Never>?
@@ -443,6 +508,9 @@ final class StatusPopoverViewModel: ObservableObject {
         self.clipboard = clipboard
         self.sourceLanguage = store.settings.translationSourceLanguage
         self.targetLanguage = store.settings.translationTargetLanguage
+        self.speechPlayer.onFinished = { [weak self] in
+            self?.speakingRole = nil
+        }
     }
 
     var canSwapLanguages: Bool {
@@ -454,8 +522,105 @@ final class StatusPopoverViewModel: ObservableObject {
     }
 
     func resetTransientUI() {
+        stopSpeaking()
         confirmClearUnpinned = false
         clearConfirmResetTask?.cancel()
+    }
+
+    func stopSpeaking() {
+        speechPlayer.stop()
+        speakingRole = nil
+    }
+
+    func toggleSpeakSource() {
+        if speakingRole == .source {
+            stopSpeaking()
+            return
+        }
+        let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let langCode = resolveSpeechCode(
+            for: trimmed,
+            selected: sourceLanguage,
+            detectedAPI: (translationResult?.sourceText == trimmed) ? translationResult?.detectedSourceLanguage : nil
+        )
+        speakingRole = .source
+        speechPlayer.speak(trimmed, languageCode: langCode)
+    }
+
+    func toggleSpeakTarget() {
+        if speakingRole == .target {
+            stopSpeaking()
+            return
+        }
+        guard let result = translationResult else { return }
+        let trimmed = result.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let langCode = resolveSpeechCode(for: trimmed, selected: result.targetLanguage.effectiveLanguage, detectedAPI: nil)
+        speakingRole = .target
+        speechPlayer.speak(trimmed, languageCode: langCode)
+    }
+
+    private func resolveSpeechCode(for text: String, selected: TranslationLanguage, detectedAPI: String?) -> String {
+        let concrete = selected.effectiveLanguage
+        if concrete != .auto {
+            return Self.bcp47(for: concrete)
+        }
+        if let apiLang = TranslationLanguage.from(apiCode: detectedAPI), apiLang != .auto {
+            return Self.bcp47(for: apiLang)
+        }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        if let dominant = recognizer.dominantLanguage,
+           let mapped = Self.bcp47(for: dominant) {
+            return mapped
+        }
+        // 单个英文词或极短文本兜底按字符脚本判定
+        let scalars = text.unicodeScalars
+        if scalars.contains(where: { (0x3040...0x30FF).contains($0.value) }) { return "ja-JP" }
+        if scalars.contains(where: { (0xAC00...0xD7AF).contains($0.value) }) { return "ko-KR" }
+        if scalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) { return "zh-CN" }
+        return "en-US"
+    }
+
+    private static func bcp47(for lang: TranslationLanguage) -> String {
+        switch lang.effectiveLanguage {
+        case .zhCN: return "zh-CN"
+        case .zhTW: return "zh-TW"
+        case .en:   return "en-US"
+        case .ja:   return "ja-JP"
+        case .ko:   return "ko-KR"
+        case .fr:   return "fr-FR"
+        case .de:   return "de-DE"
+        case .es:   return "es-ES"
+        case .ru:   return "ru-RU"
+        case .pt:   return "pt-BR"
+        case .it:   return "it-IT"
+        case .ar:   return "ar-SA"
+        case .th:   return "th-TH"
+        case .vi:   return "vi-VN"
+        case .auto, .systemDefault: return "en-US"
+        }
+    }
+
+    private static func bcp47(for nlLang: NLLanguage) -> String? {
+        switch nlLang {
+        case .simplifiedChinese:  return "zh-CN"
+        case .traditionalChinese: return "zh-TW"
+        case .english:            return "en-US"
+        case .japanese:           return "ja-JP"
+        case .korean:             return "ko-KR"
+        case .french:             return "fr-FR"
+        case .german:             return "de-DE"
+        case .spanish:            return "es-ES"
+        case .russian:            return "ru-RU"
+        case .portuguese:         return "pt-BR"
+        case .italian:            return "it-IT"
+        case .arabic:             return "ar-SA"
+        case .thai:               return "th-TH"
+        case .vietnamese:         return "vi-VN"
+        default:                  return nil
+        }
     }
 
     func setSourceLanguage(_ lang: TranslationLanguage) {
@@ -492,6 +657,7 @@ final class StatusPopoverViewModel: ObservableObject {
     }
 
     func clearInput() {
+        stopSpeaking()
         translateTask?.cancel()
         inputText = ""
         translationResult = nil
@@ -976,11 +1142,31 @@ struct StatusPopoverView: View {
                 }
             }
 
-            // 翻译工具栏（源语言 ⌄ ⇄ 目标语言 ⌄ + 翻译）
+            // 翻译工具栏（源语言 ⌄ ⇄ 目标语言 ⌄ + 发音 + 翻译）
             HStack(spacing: 6) {
                 languageSelectorBar
 
                 Spacer(minLength: 4)
+
+                // 原文朗读：纯图标（与语言胶囊同高）
+                let hasInput = !viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let isSpeakingSource = viewModel.speakingRole == .source
+                Button {
+                    viewModel.toggleSpeakSource()
+                } label: {
+                    Image(systemName: isSpeakingSource ? "stop.fill" : "speaker.wave.2")
+                        .font(.system(size: isSpeakingSource ? 9.5 : 10.5, weight: .semibold))
+                        .foregroundStyle(isSpeakingSource ? accentColor : (hasInput ? primaryText.opacity(0.82) : secondaryText.opacity(0.35)))
+                        .frame(width: 26, height: 22)
+                        .background(isSpeakingSource ? accentColor.opacity(isDark ? 0.22 : 0.14) : surfaceFill(strong: false))
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(isSpeakingSource ? accentColor.opacity(0.35) : hairlineBorderColor, lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasInput && !isSpeakingSource)
+                .help(isSpeakingSource ? "停止朗读" : "朗读原文")
 
                 Button {
                     viewModel.translateCurrentInput()
@@ -1145,6 +1331,21 @@ struct StatusPopoverView: View {
                 }
                 .buttonStyle(.plain)
                 .help(viewModel.copiedResultBanner ? "已复制译文" : "复制译文")
+
+                // 朗读译文：纯图标
+                let isSpeakingTarget = viewModel.speakingRole == .target
+                Button {
+                    viewModel.toggleSpeakTarget()
+                } label: {
+                    Image(systemName: isSpeakingTarget ? "stop.fill" : "speaker.wave.2")
+                        .font(.system(size: isSpeakingTarget ? 9.5 : 10.5, weight: .semibold))
+                        .foregroundStyle(accentColor)
+                        .frame(width: 26, height: 22)
+                        .background(accentColor.opacity(isDark ? 0.20 : 0.13))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(isSpeakingTarget ? "停止朗读" : "朗读译文")
 
                 // 存为便签：纯文字
                 Button {

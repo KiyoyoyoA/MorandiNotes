@@ -1,4 +1,8 @@
-# MorandiNotes · 莫兰迪磨砂便签 & 闪念胶囊
+<p align="center">
+  <img src="Resources/AppIcon.png" width="128" height="128" alt="MorandiNotes App Icon" />
+</p>
+
+<h1 align="center">MorandiNotes · 莫兰迪磨砂便签 &amp; 闪念胶囊</h1>
 
 > A lightweight, native macOS sticky notes, voice flash-capsule, quick translator & plain-text clipboard app crafted with Swift & SwiftUI — featuring Morandi palettes, real-time frosted glass, auto light/dark mode, smart left/right edge docking, interactive Markdown checklists, image attachments, instant voice-to-text, and a menu-bar quick-translate & clipboard panel.
 
@@ -37,7 +41,7 @@
 
 ### 6. 菜单栏磨砂速译 & 纯文字剪贴板
 - **状态栏磨砂面板**：左键点击菜单栏图标呼出莫兰迪磨砂面板（右键保留完整功能菜单），顶栏集成 **图钉固定**（固定后点击外部或 `Esc` 不收起，且可按住顶栏自由拖动）、**闪念胶囊显隐开关** 与新建便签入口。
-- **14 种常用语言免费速译**：支持简体中文、繁体中文、英语、日语、韩语、法语、德语、西班牙语、俄语、葡萄牙语、意大利语、阿拉伯语、泰语、越南语自由互译，默认「自动识别 → 跟随本机系统语言」，并在自动模式下智能防同语种无意义互翻；内置免费在线主/备线路（无需 API Key），支持 `⌘↩` 快捷翻译、复制译文与一键存为莫兰迪便签。
+- **14 种常用语言免费速译 & 原生发音**：支持简体中文、繁体中文、英语、日语、韩语、法语、德语、西班牙语、俄语、葡萄牙语、意大利语、阿拉伯语、泰语、越南语自由互译，默认「自动识别 → 跟随本机系统语言」，并在自动模式下智能防同语种无意义互翻；内置免费在线主/备线路（无需 API Key），支持 `⌘↩` 快捷翻译、原文/译文一键原生语音朗读（自动识别语种，单词与整句均可发声）、复制译文与一键存为莫兰迪便签。
 - **纯文字剪贴板历史**：自动过滤文件与图片仅保留纯文本，记录来源 App 图标角标、相对时间与字符数，支持实时搜索、置顶保护、在 `⋯` 菜单中自定义保留条数（`30 / 50 / 80 / 150 / 300` 条），以及卡片底部悬停操作栏一键翻译、存便签、置顶或删除（绝不遮挡正文）。
 
 ---
@@ -45,7 +49,7 @@
 ## 快速开始
 
 ### 方式一：直接下载运行（推荐）
-前往本仓库右侧 **[Releases](../../releases)** 下载最新打包好的 `MorandiNotes-v1.0.0-macOS.zip`，解压后把 `MorandiNotes.app` 拖入「应用程序」文件夹即可使用（**无需苹果开发者账号**）。
+前往本仓库右侧 **[Releases](../../releases)** 下载最新打包好的 `MorandiNotes-v1.1.0-macOS.zip`，解压后把 `MorandiNotes.app` 拖入「应用程序」文件夹即可使用（**无需苹果开发者账号**）。
 
 > [!NOTE]
 > **首次打开若被 macOS 拦截怎么办？**
