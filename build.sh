@@ -13,7 +13,11 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
 mkdir -p "$ICONSET_DIR"
 
-echo "🎨 生成莫兰迪风格应用图标..."
+if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
+    echo "🎨 使用自定义莫兰迪应用图标 (Resources/AppIcon.icns)..."
+    cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+else
+    echo "🎨 生成莫兰迪风格应用图标..."
 cat > "$BUILD_TMP/gen_icon.swift" << 'EOF'
 import AppKit
 
@@ -96,6 +100,7 @@ EOF
 
 swift "$BUILD_TMP/gen_icon.swift" "$ICONSET_DIR"
 iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
 
 echo "🔨 编译 Swift 原生可执行文件..."
 ARCH="$(uname -m)"
