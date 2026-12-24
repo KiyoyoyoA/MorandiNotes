@@ -46,6 +46,14 @@ final class MorandiPanel: NSPanel {
 final class HoverTrackingContainerView: NSView {
     var onMouseEntered: (() -> Void)?
     var onMouseExited: (() -> Void)?
+    var trackingInset: CGFloat = 0
+    var customTrackingRect: NSRect? {
+        didSet {
+            if oldValue != customTrackingRect {
+                updateTrackingAreas()
+            }
+        }
+    }
     private var trackingArea: NSTrackingArea?
 
     override func updateTrackingAreas() {
@@ -53,12 +61,20 @@ final class HoverTrackingContainerView: NSView {
         if let existing = trackingArea {
             removeTrackingArea(existing)
         }
-        let options: NSTrackingArea.Options = [
+        let rect: NSRect
+        var options: NSTrackingArea.Options = [
             .mouseEnteredAndExited,
-            .activeAlways,
-            .inVisibleRect
+            .activeAlways
         ]
-        let area = NSTrackingArea(rect: bounds, options: options, owner: self, userInfo: nil)
+        if let customTrackingRect {
+            rect = customTrackingRect
+        } else if trackingInset > 0 {
+            rect = bounds.insetBy(dx: trackingInset, dy: trackingInset)
+        } else {
+            rect = bounds
+            options.insert(.inVisibleRect)
+        }
+        let area = NSTrackingArea(rect: rect, options: options, owner: self, userInfo: nil)
         addTrackingArea(area)
         trackingArea = area
     }

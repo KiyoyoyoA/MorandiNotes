@@ -153,6 +153,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         voiceItem.target = self
         menu.addItem(voiceItem)
 
+        let voiceNewNoteItem = NSMenuItem(title: "每次语音生成独立新便签", action: #selector(actionToggleVoiceCreatesNewNote), keyEquivalent: "")
+        voiceNewNoteItem.target = self
+        voiceNewNoteItem.state = store.settings.voiceCreatesNewNote ? .on : .off
+        menu.addItem(voiceNewNoteItem)
+
         if !compactForPopover {
             let capsuleToggleTitle = (capsuleController?.panel.isVisible ?? false) ? "隐藏闪念胶囊悬浮条" : "显示闪念胶囊悬浮条"
             let capsuleToggleItem = NSMenuItem(title: capsuleToggleTitle, action: #selector(actionToggleCapsule), keyEquivalent: "")
@@ -257,6 +262,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func actionToggleCapsule() {
         toggleCapsuleVisibility()
+    }
+
+    @objc private func actionToggleVoiceCreatesNewNote() {
+        store.settings.voiceCreatesNewNote.toggle()
+        store.saveImmediately()
     }
 
     @objc private func actionExpandAllDocked() {

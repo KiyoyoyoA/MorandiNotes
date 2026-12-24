@@ -29,12 +29,15 @@ struct MorandiGlassBackground: View {
     let opacityLevel: Double
     var cornerRadius: CGFloat = 18
     var dockedTabEdge: DockEdge = .none
+    var useCircularCornerStyle: Bool = false
+    var showLightOuterHairline: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
 
     private var cardShape: UnevenRoundedRectangle {
         let r: CGFloat = cornerRadius
+        let style: RoundedCornerStyle = useCircularCornerStyle ? .circular : .continuous
         switch dockedTabEdge {
         case .left:
             return UnevenRoundedRectangle(
@@ -58,7 +61,7 @@ struct MorandiGlassBackground: View {
                 bottomLeadingRadius: r,
                 bottomTrailingRadius: r,
                 topTrailingRadius: r,
-                style: .continuous
+                style: style
             )
         }
     }
@@ -86,14 +89,20 @@ struct MorandiGlassBackground: View {
                 .strokeBorder(
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(isDark ? 0.25 : 0.70),
-                            Color.white.opacity(isDark ? 0.07 : 0.20)
+                            Color.white.opacity(isDark ? 0.26 : 0.85),
+                            Color.white.opacity(isDark ? 0.08 : 0.30)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
                     lineWidth: 1
                 )
+
+            // 浅色底下的轻柔外轮廓细线（对齐 Vellum 玻璃描边，关掉系统重阴影后依然清晰通透）
+            if showLightOuterHairline && !isDark {
+                cardShape
+                    .strokeBorder(Color.black.opacity(0.085), lineWidth: 0.75)
+            }
         }
         .clipShape(cardShape)
     }

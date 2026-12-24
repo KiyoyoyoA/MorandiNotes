@@ -311,6 +311,7 @@ struct AppSettings: Codable {
     var capsuleX: Double?
     var capsuleY: Double?
     var capsuleVisible: Bool = true
+    var capsuleCollapsed: Bool = false
     var voiceCreatesNewNote: Bool = true
     var translationSourceLanguage: TranslationLanguage = .auto
     var translationTargetLanguage: TranslationLanguage = .systemDefault
@@ -322,6 +323,7 @@ struct AppSettings: Codable {
         case capsuleX
         case capsuleY
         case capsuleVisible
+        case capsuleCollapsed
         case voiceCreatesNewNote
         case translationSourceLanguage
         case translationTargetLanguage
@@ -337,6 +339,7 @@ struct AppSettings: Codable {
         capsuleX = try c.decodeIfPresent(Double.self, forKey: .capsuleX)
         capsuleY = try c.decodeIfPresent(Double.self, forKey: .capsuleY)
         capsuleVisible = try c.decodeIfPresent(Bool.self, forKey: .capsuleVisible) ?? true
+        capsuleCollapsed = try c.decodeIfPresent(Bool.self, forKey: .capsuleCollapsed) ?? false
         voiceCreatesNewNote = try c.decodeIfPresent(Bool.self, forKey: .voiceCreatesNewNote) ?? true
         translationSourceLanguage = try c.decodeIfPresent(TranslationLanguage.self, forKey: .translationSourceLanguage) ?? .auto
         translationTargetLanguage = try c.decodeIfPresent(TranslationLanguage.self, forKey: .translationTargetLanguage) ?? .systemDefault

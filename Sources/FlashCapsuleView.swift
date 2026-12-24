@@ -1,29 +1,62 @@
 import SwiftUI
 import AppKit
 
-/// 闪念胶囊悬浮窗控制器（可拖动、可置顶、录音时自动向上平滑展开）
+/// 闪念胶囊悬浮窗形态（圆形收起态 / 悬停滑出展开区 / 药丸常态 / 录音展开态）
+enum CapsuleLayoutMode: Equatable {
+    case orb
+    case orbPeeking
+    case pill
+    case recording
+}
+
+/// 胶囊视图与窗口控制器共享的实时悬停/展开状态（支持非激活态可靠悬停感知）
+@MainActor
+final class FlashCapsuleUIState: ObservableObject {
+    @Published var isOrbPeeking: Bool = false
+}
+
+/// 闪念胶囊悬浮窗控制器（空白处直拖、纯 GPU 视图宽度展开消除窗口缩放抖动、对齐 Vellum 轻盈阴影）
 @MainActor
 final class FlashCapsuleWindowController: NSObject, NSWindowDelegate {
     let panel: MorandiPanel
+    private let container: HoverTrackingContainerView
+    private let uiState = FlashCapsuleUIState()
     private weak var store: NotesStore?
     private var isProgrammaticMove = false
+    private var isDraggingOrb = false
+    private var currentMode: CapsuleLayoutMode
+    private var peekEnterWorkItem: DispatchWorkItem?
+    private var peekLeaveWorkItem: DispatchWorkItem?
+    private var shrinkPanelWorkItem: DispatchWorkItem?
+    private var suppressPeekUntil: Date = .distantPast
 
-    private let compactSize = NSSize(width: 288, height: 48)
-    private let expandedSize = NSSize(width: 356, height: 184)
+    /// 透明阴影留白边（关掉系统重黑阴影，用柔和轻量自定义阴影，浅色底通透干净）
+    static let shadowInset: CGFloat = 12
 
-    private var anchorOrigin: NSPoint
+    static let orbContentSize = NSSize(width: 48, height: 48)
+    static let orbPeekContentSize = NSSize(width: 66, height: 48)
+    static let pillContentSize = NSSize(width: 220, height: 48)
+    static let expandedContentSize = NSSize(width: 356, height: 184)
+
+    /// 记录非录音态时的稳定锚点（左边缘 + 底边缘），保证展开/收回与录音结束时原点零偏移
+    private var restingOrigin: NSPoint
 
     init(store: NotesStore) {
         self.store = store
+        let initialMode: CapsuleLayoutMode = store.settings.capsuleCollapsed ? .orb : .pill
+        self.currentMode = initialMode
+        let contentSize = Self.contentSize(for: initialMode)
+        let pad = Self.shadowInset
+        let initialPanelSize = NSSize(width: contentSize.width + pad * 2, height: contentSize.height + pad * 2)
 
         let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let defaultX = vf.midX - compactSize.width / 2
-        let defaultY = vf.minY + 26
+        let defaultX = vf.midX - initialPanelSize.width / 2
+        let defaultY = vf.minY + 26 - pad
         let savedX = store.settings.capsuleX ?? defaultX
         let savedY = store.settings.capsuleY ?? defaultY
-        self.anchorOrigin = NSPoint(x: savedX, y: savedY)
+        self.restingOrigin = NSPoint(x: savedX, y: savedY)
 
-        let initialRect = NSRect(origin: anchorOrigin, size: compactSize)
+        let initialRect = NSRect(origin: restingOrigin, size: initialPanelSize)
         let panel = MorandiPanel(
             contentRect: initialRect,
             styleMask: [.borderless],
@@ -32,7 +65,8 @@ final class FlashCapsuleWindowController: NSObject, NSWindowDelegate {
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        // 关闭 macOS 默认厚重灰黑窗口阴影与深边，改由视图内柔和轻量阴影绘制（对齐 Vellum 通透质感）
+        panel.hasShadow = false
         panel.isMovable = false
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
@@ -40,24 +74,63 @@ final class FlashCapsuleWindowController: NSObject, NSWindowDelegate {
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
+        let container = HoverTrackingContainerView(frame: NSRect(origin: .zero, size: initialPanelSize))
+        container.autoresizingMask = [.width, .height]
+        container.customTrackingRect = NSRect(x: pad, y: pad, width: contentSize.width, height: contentSize.height)
+
         self.panel = panel
+        self.container = container
         super.init()
 
         panel.delegate = self
 
+        container.onMouseEntered = { [weak self] in
+            Task { @MainActor in
+                self?.handlePointerEntered()
+            }
+        }
+        container.onMouseExited = { [weak self] in
+            Task { @MainActor in
+                self?.handlePointerExited()
+            }
+        }
+
         let view = FlashCapsuleView(
             store: store,
-            onLayoutExpandedChanged: { [weak self] expanded in
-                self?.resizeKeepingBottomAnchored(expanded: expanded)
+            uiState: uiState,
+            onPrepareExpandMode: { [weak self] mode in
+                self?.prepareCanvasIfGrowing(for: mode)
+            },
+            onLayoutModeChanged: { [weak self] mode in
+                self?.transition(to: mode)
+            },
+            onOrbDragStateChanged: { [weak self] dragging in
+                self?.handleOrbDragStateChanged(dragging)
+            },
+            onManualCollapseRequested: { [weak self] in
+                self?.suppressPeekUntil = Date().addingTimeInterval(0.38)
+                self?.peekEnterWorkItem?.cancel()
+                self?.peekLeaveWorkItem?.cancel()
+                self?.uiState.isOrbPeeking = false
             },
             onDragEnded: { [weak self] _ in
                 self?.saveCurrentOrigin()
             }
         )
         let hostingView = NSHostingView(rootView: view)
-        hostingView.frame = NSRect(origin: .zero, size: compactSize)
+        hostingView.frame = container.bounds
         hostingView.autoresizingMask = [.width, .height]
-        panel.contentView = hostingView
+        container.addSubview(hostingView)
+        panel.contentView = container
+    }
+
+    static func contentSize(for mode: CapsuleLayoutMode) -> NSSize {
+        switch mode {
+        case .orb:        return orbContentSize
+        case .orbPeeking: return orbPeekContentSize
+        case .pill:       return pillContentSize
+        case .recording:  return expandedContentSize
+        }
     }
 
     func show() {
@@ -65,6 +138,10 @@ final class FlashCapsuleWindowController: NSObject, NSWindowDelegate {
     }
 
     func hide() {
+        peekEnterWorkItem?.cancel()
+        peekLeaveWorkItem?.cancel()
+        shrinkPanelWorkItem?.cancel()
+        uiState.isOrbPeeking = false
         panel.orderOut(nil)
     }
 
@@ -84,6 +161,73 @@ final class FlashCapsuleWindowController: NSObject, NSWindowDelegate {
         guard let store else { return }
         SpeechManager.shared.startRecording(target: .capsule) { text in
             Self.commitCapturedText(text, store: store)
+        }
+    }
+
+    private var visibleCapsuleScreenFrame: NSRect {
+        let pad = Self.shadowInset
+        let visible = Self.contentSize(for: currentMode)
+        return NSRect(
+            x: panel.frame.minX + pad,
+            y: panel.frame.minY + pad,
+            width: visible.width,
+            height: visible.height
+        )
+    }
+
+    private func handlePointerEntered() {
+        peekLeaveWorkItem?.cancel()
+        guard let store,
+              store.settings.capsuleCollapsed,
+              !isDraggingOrb,
+              currentMode == .orb,
+              Date() >= suppressPeekUntil else { return }
+
+        peekEnterWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self,
+                      let store = self.store,
+                      store.settings.capsuleCollapsed,
+                      !self.isDraggingOrb,
+                      self.currentMode == .orb,
+                      self.visibleCapsuleScreenFrame.insetBy(dx: -4, dy: -4).contains(NSEvent.mouseLocation) else { return }
+                // 先一步扩大透明窗口画布（左下角原点零偏移），再触发 SwiftUI 宽度展开，彻底消除首帧挤压抖动
+                self.prepareCanvasIfGrowing(for: .orbPeeking)
+                self.uiState.isOrbPeeking = true
+            }
+        }
+        peekEnterWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: work)
+    }
+
+    private func handlePointerExited() {
+        peekEnterWorkItem?.cancel()
+        guard uiState.isOrbPeeking else { return }
+
+        peekLeaveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, self.uiState.isOrbPeeking else { return }
+                let mouse = NSEvent.mouseLocation
+                if !self.visibleCapsuleScreenFrame.insetBy(dx: -4, dy: -4).contains(mouse) {
+                    self.uiState.isOrbPeeking = false
+                }
+            }
+        }
+        peekLeaveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+
+    private func handleOrbDragStateChanged(_ dragging: Bool) {
+        isDraggingOrb = dragging
+        if dragging {
+            peekEnterWorkItem?.cancel()
+            peekLeaveWorkItem?.cancel()
+            suppressPeekUntil = Date().addingTimeInterval(0.32)
+            if uiState.isOrbPeeking {
+                uiState.isOrbPeeking = false
+            }
         }
     }
 
@@ -121,36 +265,137 @@ final class FlashCapsuleWindowController: NSObject, NSWindowDelegate {
         return f.string(from: Date())
     }
 
-    private func resizeKeepingBottomAnchored(expanded: Bool) {
-        let targetSize = expanded ? expandedSize : compactSize
+    private func panelSize(for mode: CapsuleLayoutMode) -> NSSize {
+        let content = Self.contentSize(for: mode)
+        let pad = Self.shadowInset * 2
+        return NSSize(width: content.width + pad, height: content.height + pad)
+    }
+
+    private func updateTrackingRect(for mode: CapsuleLayoutMode) {
+        let pad = Self.shadowInset
+        let content = Self.contentSize(for: mode)
+        container.customTrackingRect = NSRect(x: pad, y: pad, width: content.width, height: content.height)
+    }
+
+    /// 变宽前提前同步扩好透明窗口画布（左下角锚定不动），确保 SwiftUI 展开动画首帧绝不溢出或挤压圆钮
+    private func prepareCanvasIfGrowing(for nextMode: CapsuleLayoutMode) {
+        guard nextMode != .recording else { return }
+        shrinkPanelWorkItem?.cancel()
+        let pad = Self.shadowInset
+        let targetPanelSize = panelSize(for: nextMode)
         let currentFrame = panel.frame
-        // 保持底部中心稳定，向上展开
-        let newX = currentFrame.midX - targetSize.width / 2
-        let newY = currentFrame.minY
-
         let vf = (panel.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let clampedX = min(max(vf.minX + 12, newX), vf.maxX - targetSize.width - 12)
-        let clampedY = min(max(vf.minY + 12, newY), vf.maxY - targetSize.height - 12)
+        let clampedX = min(max(vf.minX + 12 - pad, currentFrame.minX), vf.maxX - targetPanelSize.width - 12 + pad)
+        let clampedY = min(max(vf.minY + 12 - pad, currentFrame.minY), vf.maxY - targetPanelSize.height - 12 + pad)
+        let targetRect = NSRect(x: clampedX, y: clampedY, width: targetPanelSize.width, height: targetPanelSize.height)
 
-        let targetRect = NSRect(x: clampedX, y: clampedY, width: targetSize.width, height: targetSize.height)
+        if targetRect.width > currentFrame.width || abs(targetRect.minX - currentFrame.minX) > 0.5 {
+            isProgrammaticMove = true
+            panel.setFrame(targetRect, display: true, animate: false)
+            isProgrammaticMove = false
+        }
+    }
+
+    private func transition(to nextMode: CapsuleLayoutMode) {
+        let previousMode = currentMode
+        guard previousMode != nextMode else { return }
+        currentMode = nextMode
+        shrinkPanelWorkItem?.cancel()
+
+        let pad = Self.shadowInset
+        let targetPanelSize = panelSize(for: nextMode)
+        let currentFrame = panel.frame
+        let vf = (panel.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        // 1) 横向形态切换（圆形 ⇄ 微探头 ⇄ 完整药丸）：
+        //    彻底禁止 NSWindow.animator().setFrame 与 SwiftUI 同时动画（避免左端麦克风圆钮亚像素抖动）：
+        //    - 变宽：同步一步到位扩大透明窗口画布（左下角原点零变动），由 SwiftUI 内部以 GPU 动画丝滑向右伸展；
+        //    - 变窄：保持画布不动让 SwiftUI 先平滑收回，待动画结束后再静默裁掉右侧多余透明区域。
+        if previousMode != .recording && nextMode != .recording {
+            let rawX = (nextMode == .orb) ? restingOrigin.x : currentFrame.minX
+            let rawY = currentFrame.minY
+            let clampedX = min(max(vf.minX + 12 - pad, rawX), vf.maxX - targetPanelSize.width - 12 + pad)
+            let clampedY = min(max(vf.minY + 12 - pad, rawY), vf.maxY - targetPanelSize.height - 12 + pad)
+            let targetRect = NSRect(x: clampedX, y: clampedY, width: targetPanelSize.width, height: targetPanelSize.height)
+
+            if nextMode == .orb || nextMode == .pill {
+                restingOrigin = targetRect.origin
+            }
+
+            let isGrowing = targetRect.width > currentFrame.width || abs(targetRect.minX - currentFrame.minX) > 0.5
+            if isGrowing {
+                isProgrammaticMove = true
+                panel.setFrame(targetRect, display: true, animate: false)
+                isProgrammaticMove = false
+                updateTrackingRect(for: nextMode)
+                if nextMode == .orb || nextMode == .pill {
+                    saveCurrentOrigin()
+                }
+            } else {
+                // 先更新悬停热区，待 SwiftUI 收回动画完成后静默收缩透明窗口边界
+                updateTrackingRect(for: nextMode)
+                let work = DispatchWorkItem { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.currentMode == nextMode else { return }
+                        self.isProgrammaticMove = true
+                        self.panel.setFrame(targetRect, display: true, animate: false)
+                        self.isProgrammaticMove = false
+                        self.updateTrackingRect(for: nextMode)
+                        if nextMode == .orb || nextMode == .pill {
+                            self.saveCurrentOrigin()
+                        }
+                    }
+                }
+                shrinkPanelWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+            }
+            return
+        }
+
+        // 2) 进入 / 退出录音大面板
+        let rawX: CGFloat
+        let rawY: CGFloat
+        if nextMode == .recording {
+            if previousMode != .orbPeeking {
+                restingOrigin = currentFrame.origin
+            }
+            let visibleMidX = currentFrame.minX + pad + Self.contentSize(for: previousMode).width / 2
+            rawX = visibleMidX - targetPanelSize.width / 2
+            rawY = currentFrame.minY
+        } else {
+            rawX = restingOrigin.x
+            rawY = restingOrigin.y
+        }
+
+        let clampedX = min(max(vf.minX + 12 - pad, rawX), vf.maxX - targetPanelSize.width - 12 + pad)
+        let clampedY = min(max(vf.minY + 12 - pad, rawY), vf.maxY - targetPanelSize.height - 12 + pad)
+        let targetRect = NSRect(x: clampedX, y: clampedY, width: targetPanelSize.width, height: targetPanelSize.height)
+
+        if nextMode == .orb || nextMode == .pill {
+            restingOrigin = targetRect.origin
+        }
 
         isProgrammaticMove = true
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.24
+            ctx.duration = 0.20
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().setFrame(targetRect, display: true)
         }, completionHandler: { [weak self] in
             Task { @MainActor in
                 self?.isProgrammaticMove = false
+                self?.updateTrackingRect(for: nextMode)
+                if nextMode == .orb || nextMode == .pill {
+                    self?.saveCurrentOrigin()
+                }
             }
         })
     }
 
     func saveCurrentOrigin() {
-        guard let store else { return }
-        anchorOrigin = panel.frame.origin
-        store.settings.capsuleX = Double(anchorOrigin.x)
-        store.settings.capsuleY = Double(anchorOrigin.y)
+        guard let store, currentMode == .orb || currentMode == .pill else { return }
+        restingOrigin = panel.frame.origin
+        store.settings.capsuleX = Double(restingOrigin.x)
+        store.settings.capsuleY = Double(restingOrigin.y)
         store.scheduleSave()
     }
 
@@ -160,23 +405,219 @@ final class FlashCapsuleWindowController: NSObject, NSWindowDelegate {
     }
 }
 
-/// 闪念胶囊 SwiftUI 界面（支持轻点开关录音 & 长按说话松开即存）
+/// 录音圆钮专用原生交互层：精准区分「拖动移位 / 轻点录音 / 长按说话松手即存 / 右键菜单」，在圆形与药丸态全程常驻不重建
+private struct OrbInteractionArea: NSViewRepresentable {
+    var isCollapsed: Bool
+    var onTapRecord: () -> Void
+    var onHoldRecordStart: () -> Void
+    var onHoldRecordEnd: () -> Void
+    var onDragStateChanged: ((Bool) -> Void)?
+    var onDragEnded: ((NSPoint) -> Void)?
+    var onToggleCollapse: () -> Void
+    var onCreateNewNote: () -> Void
+    var onHideCapsule: () -> Void
+
+    func makeNSView(context: Context) -> OrbInteractionNSView {
+        let view = OrbInteractionNSView()
+        apply(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: OrbInteractionNSView, context: Context) {
+        apply(to: nsView)
+    }
+
+    private func apply(to view: OrbInteractionNSView) {
+        view.isCollapsed = isCollapsed
+        view.onTapRecord = onTapRecord
+        view.onHoldRecordStart = onHoldRecordStart
+        view.onHoldRecordEnd = onHoldRecordEnd
+        view.onDragStateChanged = onDragStateChanged
+        view.onDragEnded = onDragEnded
+        view.onToggleCollapse = onToggleCollapse
+        view.onCreateNewNote = onCreateNewNote
+        view.onHideCapsule = onHideCapsule
+    }
+
+    final class OrbInteractionNSView: NSView {
+        var isCollapsed: Bool = true
+        var onTapRecord: (() -> Void)?
+        var onHoldRecordStart: (() -> Void)?
+        var onHoldRecordEnd: (() -> Void)?
+        var onDragStateChanged: ((Bool) -> Void)?
+        var onDragEnded: ((NSPoint) -> Void)?
+        var onToggleCollapse: (() -> Void)?
+        var onCreateNewNote: (() -> Void)?
+        var onHideCapsule: (() -> Void)?
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+
+        override func rightMouseDown(with event: NSEvent) {
+            let menu = NSMenu()
+            let toggleItem = NSMenuItem(
+                title: isCollapsed ? "展开为胶囊条" : "收起为录音圆形",
+                action: #selector(handleToggleCollapse),
+                keyEquivalent: ""
+            )
+            toggleItem.target = self
+            menu.addItem(toggleItem)
+
+            let noteItem = NSMenuItem(title: "新建莫兰迪便签", action: #selector(handleNewNote), keyEquivalent: "")
+            noteItem.target = self
+            menu.addItem(noteItem)
+
+            menu.addItem(NSMenuItem.separator())
+
+            let hideItem = NSMenuItem(title: "隐藏闪念胶囊", action: #selector(handleHide), keyEquivalent: "")
+            hideItem.target = self
+            menu.addItem(hideItem)
+
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+        }
+
+        @objc private func handleToggleCollapse() { onToggleCollapse?() }
+        @objc private func handleNewNote() { onCreateNewNote?() }
+        @objc private func handleHide() { onHideCapsule?() }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let window else {
+                super.mouseDown(with: event)
+                return
+            }
+
+            let startMouse = NSEvent.mouseLocation
+            let startOrigin = window.frame.origin
+            let holdDeadline = Date().addingTimeInterval(0.28)
+            var didDrag = false
+            var didStartHoldRecord = false
+            var latestMouse = startMouse
+
+            while true {
+                let waitUntil: Date = (didDrag || didStartHoldRecord) ? .distantFuture : holdDeadline
+                let nextEvent = window.nextEvent(
+                    matching: [.leftMouseDragged, .leftMouseUp],
+                    until: waitUntil,
+                    inMode: .eventTracking,
+                    dequeue: true
+                )
+
+                if nextEvent == nil {
+                    // 按住原地超过 0.28s：进入长按说话模式
+                    if !didDrag && !didStartHoldRecord {
+                        didStartHoldRecord = true
+                        onHoldRecordStart?()
+                    }
+                    continue
+                }
+
+                guard let ev = nextEvent else { break }
+                latestMouse = NSEvent.mouseLocation
+                let dx = latestMouse.x - startMouse.x
+                let dy = latestMouse.y - startMouse.y
+
+                if !didStartHoldRecord {
+                    if !didDrag && hypot(dx, dy) > 4.0 {
+                        didDrag = true
+                        onDragStateChanged?(true)
+                        NSCursor.closedHand.push()
+                    }
+                    if didDrag {
+                        window.setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+                    }
+                }
+
+                if ev.type == .leftMouseUp {
+                    break
+                }
+            }
+
+            if didDrag {
+                NSCursor.pop()
+                onDragStateChanged?(false)
+                onDragEnded?(latestMouse)
+            } else if didStartHoldRecord {
+                onHoldRecordEnd?()
+            } else {
+                onTapRecord?()
+            }
+        }
+    }
+}
+
+/// 胶囊内统一风格圆底图标按钮（自带悬停微高亮反馈与清晰指针，表意一目了然）
+private struct CapsuleIconButton: View {
+    let systemName: String
+    let iconSize: CGFloat
+    let weight: Font.Weight
+    let foreground: Color
+    let fillBase: Color
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: iconSize, weight: weight))
+                .foregroundStyle(isHovering ? foreground.opacity(1.0) : foreground.opacity(0.84))
+                .frame(width: 26, height: 26)
+                .background(
+                    Circle().fill(fillBase.opacity(isHovering ? 0.14 : 0.07))
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
+        .help(helpText)
+    }
+}
+
+/// 闪念胶囊 SwiftUI 界面（空白处直拖、单圆钮常驻零抖动、圆形悬停微微探出展开箭头）
 struct FlashCapsuleView: View {
     @ObservedObject var store: NotesStore
-    var onLayoutExpandedChanged: (Bool) -> Void
+    @ObservedObject var uiState: FlashCapsuleUIState
+    var onPrepareExpandMode: ((CapsuleLayoutMode) -> Void)? = nil
+    var onLayoutModeChanged: (CapsuleLayoutMode) -> Void
+    var onOrbDragStateChanged: ((Bool) -> Void)? = nil
+    var onManualCollapseRequested: (() -> Void)? = nil
     var onDragEnded: ((NSPoint) -> Void)? = nil
 
     @ObservedObject private var speech = SpeechManager.shared
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var showOptions = false
-    @State private var pressStartTime: Date?
     @State private var pulseScale: CGFloat = 1.0
     @State private var copiedToast = false
+    @State private var isHoveringPeekExpand = false
 
     private var isDark: Bool { colorScheme == .dark }
     private var isCapsuleActive: Bool {
         (speech.isRecording && speech.currentTarget == .capsule) || speech.errorMessage != nil
+    }
+
+    private var isCollapsed: Bool {
+        store.settings.capsuleCollapsed
+    }
+
+    private var currentLayoutMode: CapsuleLayoutMode {
+        if isCapsuleActive { return .recording }
+        if isCollapsed {
+            return uiState.isOrbPeeking ? .orbPeeking : .orb
+        }
+        return .pill
+    }
+
+    private var visibleContentSize: NSSize {
+        FlashCapsuleWindowController.contentSize(for: currentLayoutMode)
     }
 
     private var accentColor: Color {
@@ -192,26 +633,42 @@ struct FlashCapsuleView: View {
     }
 
     var body: some View {
-        ZStack {
-            MorandiGlassBackground(
-                palette: .oatCream,
-                opacityLevel: isDark ? 0.56 : 0.62,
-                cornerRadius: isCapsuleActive ? 22 : 24
-            )
+        ZStack(alignment: .bottomLeading) {
+            Color.clear
 
-            WindowDragArea(onDragEnded: onDragEnded)
+            ZStack(alignment: .leading) {
+                MorandiGlassBackground(
+                    palette: .oatCream,
+                    opacityLevel: isDark ? 0.56 : 0.62,
+                    cornerRadius: isCapsuleActive ? 22 : 24,
+                    useCircularCornerStyle: !isCapsuleActive,
+                    showLightOuterHairline: true
+                )
 
-            if isCapsuleActive {
-                expandedRecordingBody
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else {
-                compactPillBody
-                    .transition(.opacity)
+                if currentLayoutMode == .recording {
+                    WindowDragArea(showHandCursor: false, onDragEnded: onDragEnded)
+                    expandedRecordingBody
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                } else {
+                    unifiedCapsuleBar
+                }
             }
+            .frame(width: visibleContentSize.width, height: visibleContentSize.height, alignment: .leading)
+            // 对齐 Vellum 轻盈通透浮层阴影：浅色底只留极淡空气感投影，彻底告别 macOS 默认灰黑重阴影
+            .shadow(
+                color: Color.black.opacity(isDark ? 0.28 : 0.085),
+                radius: isDark ? 7 : 6,
+                x: 0,
+                y: 2
+            )
+            .padding(FlashCapsuleWindowController.shadowInset)
+            .animation(.easeOut(duration: 0.16), value: currentLayoutMode)
         }
-        .onChange(of: isCapsuleActive) { _, active in
-            onLayoutExpandedChanged(active)
-            if active {
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+        .onChange(of: currentLayoutMode) { _, mode in
+            onLayoutModeChanged(mode)
+            if mode == .recording {
+                uiState.isOrbPeeking = false
                 withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
                     pulseScale = 1.18
                 }
@@ -221,95 +678,176 @@ struct FlashCapsuleView: View {
         }
     }
 
-    // MARK: - 常态精致胶囊药丸
+    private func setCollapsed(_ collapsed: Bool) {
+        guard store.settings.capsuleCollapsed != collapsed else { return }
+        if collapsed {
+            onManualCollapseRequested?()
+        } else {
+            // 展开为药丸前先同步扩好窗口画布，保证左端圆钮零位移
+            onPrepareExpandMode?(.pill)
+            uiState.isOrbPeeking = false
+        }
+        isHoveringPeekExpand = false
+        store.settings.capsuleCollapsed = collapsed
+        store.saveImmediately()
+    }
 
-    private var compactPillBody: some View {
-        HStack(spacing: 10) {
-            // 语音胶囊主按钮（支持单击开始/再点结束，以及长按说话松开结束）
-            ZStack {
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                accentColor,
-                                MorandiPalette.mutedLavender.accentColor(isDark: isDark)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 32, height: 32)
-                    .shadow(color: accentColor.opacity(0.35), radius: 5, y: 2)
+    // MARK: - 统一单实体胶囊（纯圆 / 微探头 / 完整药丸共享同一个固定不动的左端录音圆钮，0.0px 抖动）
 
-                Image(systemName: "mic.fill")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.white)
+    private var unifiedCapsuleBar: some View {
+        ZStack(alignment: .leading) {
+            if currentLayoutMode == .pill {
+                // 空白处直接按住拖动即可，不显示令人误解的抓手光标
+                WindowDragArea(showHandCursor: false, onDragEnded: onDragEnded)
             }
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        if pressStartTime == nil {
-                            pressStartTime = Date()
-                            if !speech.isRecording {
-                                SpeechManager.shared.startRecording(target: .capsule) { text in
-                                    FlashCapsuleWindowController.commitCapturedText(text, store: store)
-                                }
+
+            // 1) 右侧扩展内容区（严格位于 x=48 之后，随胶囊宽度裁剪平滑显隐，绝不推动左端圆钮）
+            if currentLayoutMode == .orbPeeking {
+                Button {
+                    setCollapsed(false)
+                } label: {
+                    Image(systemName: "chevron.compact.right")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(isHoveringPeekExpand ? primaryText : secondaryText.opacity(0.85))
+                        .frame(width: 18, height: 48)
+                        .padding(.trailing, 2)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.10)) {
+                        isHoveringPeekExpand = hovering
+                    }
+                }
+                .help("展开闪念胶囊")
+                .padding(.leading, 48)
+                .transition(.opacity)
+            } else if currentLayoutMode == .pill {
+                HStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(copiedToast ? "已复制 ✓" : "闪念胶囊")
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(primaryText)
+                            .lineLimit(1)
+                        Text("⌥Space")
+                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                            .foregroundStyle(secondaryText)
+                            .lineLimit(1)
+                    }
+                    .allowsHitTesting(false)
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 5) {
+                        // 新建便签（带加号的便签图标，一眼直懂）
+                        CapsuleIconButton(
+                            systemName: "note.text.badge.plus",
+                            iconSize: 12.5,
+                            weight: .medium,
+                            foreground: secondaryText,
+                            fillBase: primaryText,
+                            helpText: "新建空白莫兰迪便签"
+                        ) {
+                            let note = store.createNote()
+                            AppDelegate.shared?.openWindowForNote(note, makeKey: true)
+                        }
+
+                        // 收起为纯录音圆形（与悬停微探头的展开箭头严格镜像）
+                        CapsuleIconButton(
+                            systemName: "chevron.left",
+                            iconSize: 11,
+                            weight: .semibold,
+                            foreground: secondaryText,
+                            fillBase: primaryText,
+                            helpText: "收起为录音圆形"
+                        ) {
+                            setCollapsed(true)
+                        }
+
+                        // 关闭（隐藏闪念胶囊，可从菜单栏重新开启）
+                        CapsuleIconButton(
+                            systemName: "xmark",
+                            iconSize: 10.5,
+                            weight: .semibold,
+                            foreground: secondaryText,
+                            fillBase: primaryText,
+                            helpText: "隐藏闪念胶囊"
+                        ) {
+                            AppDelegate.shared?.toggleCapsuleVisibility()
+                        }
+                    }
+                }
+                .padding(.leading, 50)
+                .padding(.trailing, 10)
+                .frame(width: FlashCapsuleWindowController.pillContentSize.width, height: 48)
+                .transition(.opacity)
+            }
+
+            // 2) 左端 48×48 常驻录音圆钮（三种形态全程同一节点、同一坐标 (0,0)、同一尺寸 34×34，绝对静止零抖动）
+            ZStack {
+                OrbInteractionArea(
+                    isCollapsed: isCollapsed,
+                    onTapRecord: {
+                        if speech.isRecording && speech.currentTarget == .capsule {
+                            speech.stopRecording()
+                        } else if !speech.isRecording {
+                            SpeechManager.shared.startRecording(target: .capsule) { text in
+                                FlashCapsuleWindowController.commitCapturedText(text, store: store)
                             }
                         }
-                    }
-                    .onEnded { _ in
-                        let heldDuration = Date().timeIntervalSince(pressStartTime ?? Date())
-                        pressStartTime = nil
-                        // 如果长按超过 0.48 秒，松手即完成记录；轻点一下则保持连续录音直到再点完成
-                        if heldDuration >= 0.48 && speech.isRecording {
+                    },
+                    onHoldRecordStart: {
+                        if !speech.isRecording {
+                            SpeechManager.shared.startRecording(target: .capsule) { text in
+                                FlashCapsuleWindowController.commitCapturedText(text, store: store)
+                            }
+                        }
+                    },
+                    onHoldRecordEnd: {
+                        if speech.isRecording && speech.currentTarget == .capsule {
                             speech.stopRecording()
                         }
+                    },
+                    onDragStateChanged: onOrbDragStateChanged,
+                    onDragEnded: onDragEnded,
+                    onToggleCollapse: {
+                        setCollapsed(!isCollapsed)
+                    },
+                    onCreateNewNote: {
+                        let note = store.createNote()
+                        AppDelegate.shared?.openWindowForNote(note, makeKey: true)
+                    },
+                    onHideCapsule: {
+                        AppDelegate.shared?.toggleCapsuleVisibility()
                     }
-            )
-            .help("轻点开始/完成录音，或长按说话松开即存（全局快捷键 ⌥Space）")
+                )
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(copiedToast ? "已复制到剪贴板 ✓" : "闪念胶囊")
-                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(primaryText)
-                Text("按住或点击说话 · ⌥Space")
-                    .font(.system(size: 10, design: .rounded))
-                    .foregroundStyle(secondaryText)
-            }
-            .allowsHitTesting(false)
+                ZStack {
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    accentColor,
+                                    MorandiPalette.mutedLavender.accentColor(isDark: isDark)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 34, height: 34)
+                        .shadow(color: accentColor.opacity(isDark ? 0.24 : 0.14), radius: 3, y: 1)
 
-            Spacer(minLength: 2)
-
-            // 快速新建便签
-            Button {
-                let note = store.createNote()
-                AppDelegate.shared?.openWindowForNote(note, makeKey: true)
-            } label: {
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(secondaryText)
-                    .frame(width: 26, height: 26)
-                    .background(Circle().fill(primaryText.opacity(0.06)))
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .allowsHitTesting(false)
             }
-            .buttonStyle(.plain)
-            .help("新建空白莫兰迪便签")
-
-            // 胶囊偏好设置
-            Button {
-                showOptions.toggle()
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(secondaryText)
-                    .frame(width: 24, height: 26)
-            }
-            .buttonStyle(.plain)
-            .popover(isPresented: $showOptions, arrowEdge: .top) {
-                capsuleOptionsPopover
-            }
+            .frame(width: 48, height: 48)
+            .help("轻点或长按录音（⌥Space）· 拖动移位")
         }
-        .padding(.horizontal, 10)
-        .frame(height: 48)
+        .frame(width: visibleContentSize.width, height: 48, alignment: .leading)
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .circular))
     }
 
     // MARK: - 展开态录音与实时转写面板
@@ -435,56 +973,5 @@ struct FlashCapsuleView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    // MARK: - 胶囊设置浮层
-
-    private var capsuleOptionsPopover: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("闪念胶囊设置")
-                .font(.system(size: 12.5, weight: .semibold))
-
-            Toggle(isOn: Binding(
-                get: { store.settings.voiceCreatesNewNote },
-                set: { newVal in
-                    store.settings.voiceCreatesNewNote = newVal
-                    store.saveImmediately()
-                }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("每次语音生成独立新便签")
-                        .font(.system(size: 12))
-                    Text("关闭则汇总追加到同一张「闪念胶囊」便签")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("日夜模式")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Picker("", selection: Binding(
-                    get: { store.settings.appearanceMode },
-                    set: { mode in
-                        store.settings.appearanceMode = mode
-                        AppearanceHelper.apply(mode)
-                        store.saveImmediately()
-                    }
-                )) {
-                    ForEach(AppAppearanceMode.allCases, id: \.self) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-            }
-        }
-        .padding(14)
-        .frame(width: 245)
     }
 }

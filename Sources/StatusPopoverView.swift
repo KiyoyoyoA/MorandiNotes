@@ -485,6 +485,7 @@ final class StatusPopoverViewModel: ObservableObject {
     @Published fileprivate var speakingRole: SpeechRole?
 
     @Published var isPinned: Bool = false
+    @Published var isResultExpanded: Bool = false
     @Published var copiedResultBanner: Bool = false
     @Published var copiedEntryID: UUID?
     @Published var copiedEntryBadgeText: String = "已复制"
@@ -523,6 +524,7 @@ final class StatusPopoverViewModel: ObservableObject {
 
     func resetTransientUI() {
         stopSpeaking()
+        isResultExpanded = false
         confirmClearUnpinned = false
         clearConfirmResetTask?.cancel()
     }
@@ -662,6 +664,7 @@ final class StatusPopoverViewModel: ObservableObject {
         inputText = ""
         translationResult = nil
         translationError = nil
+        isResultExpanded = false
         isTranslating = false
         requestInputFocus()
     }
@@ -887,6 +890,211 @@ private final class QuickTranslateNSTextView: NSTextView {
     }
 }
 
+// MARK: - 原生 NSTextView 译文展示区（无截断、平滑滚动、支持完整选中与复制、自动测高）
+
+private struct TranslationOutputTextView: NSViewRepresentable {
+    let text: String
+    var textColor: NSColor
+    @Binding var measuredHeight: CGFloat
+    @Binding var hasMoreBelow: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> AutoMeasuringScrollView {
+        let scrollView = AutoMeasuringScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
+        scrollView.contentView.postsBoundsChangedNotifications = true
+
+        let textView = NSTextView()
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.textContainerInset = NSSize(width: 2, height: 4)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(width: 344, height: CGFloat.greatestFiniteMagnitude)
+
+        scrollView.documentView = textView
+        scrollView.onLayoutChanged = { [weak coordinator = context.coordinator] in
+            coordinator?.remeasureIfNeeded()
+            coordinator?.updateHasMoreBelow()
+        }
+        context.coordinator.scrollView = scrollView
+        context.coordinator.textView = textView
+        context.coordinator.observeScroll(clipView: scrollView.contentView)
+        context.coordinator.apply(text: text, textColor: textColor, scrollToTop: true)
+        return scrollView
+    }
+
+    func updateNSView(_ nsView: AutoMeasuringScrollView, context: Context) {
+        context.coordinator.parent = self
+        let textChanged = context.coordinator.lastText != text
+        let colorChanged = context.coordinator.lastColor != textColor
+        if textChanged || colorChanged {
+            context.coordinator.apply(text: text, textColor: textColor, scrollToTop: textChanged)
+        } else {
+            context.coordinator.remeasureIfNeeded()
+            context.coordinator.updateHasMoreBelow()
+        }
+    }
+
+    final class Coordinator {
+        var parent: TranslationOutputTextView
+        weak var scrollView: AutoMeasuringScrollView?
+        weak var textView: NSTextView?
+        var lastText: String = ""
+        var lastColor: NSColor?
+        var lastReportedHeight: CGFloat = 0
+        var lastReportedHasMore: Bool?
+        private var boundsObserver: NSObjectProtocol?
+
+        init(_ parent: TranslationOutputTextView) {
+            self.parent = parent
+        }
+
+        deinit {
+            if let boundsObserver {
+                NotificationCenter.default.removeObserver(boundsObserver)
+            }
+        }
+
+        func observeScroll(clipView: NSClipView) {
+            if let boundsObserver {
+                NotificationCenter.default.removeObserver(boundsObserver)
+            }
+            boundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clipView,
+                queue: .main
+            ) { [weak self] _ in
+                self?.updateHasMoreBelow()
+            }
+        }
+
+        private static let outputFont: NSFont = {
+            let base = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+            if let desc = base.fontDescriptor.withDesign(.rounded),
+               let rounded = NSFont(descriptor: desc, size: 12.5) {
+                return rounded
+            }
+            return base
+        }()
+
+        func apply(text: String, textColor: NSColor, scrollToTop: Bool) {
+            guard let textView else { return }
+            lastText = text
+            lastColor = textColor
+
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = 3.5
+            paragraph.lineBreakMode = .byWordWrapping
+
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: Self.outputFont,
+                .foregroundColor: textColor,
+                .paragraphStyle: paragraph
+            ]
+            let attributed = NSAttributedString(string: text, attributes: attrs)
+            textView.textStorage?.setAttributedString(attributed)
+
+            remeasureIfNeeded()
+
+            if scrollToTop {
+                textView.scrollToBeginningOfDocument(nil)
+                if let scrollView {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak scrollView] in
+                        self?.updateHasMoreBelow()
+                        guard let scrollView,
+                              let doc = scrollView.documentView,
+                              doc.frame.height > scrollView.contentSize.height + 2 else { return }
+                        scrollView.flashScrollers()
+                    }
+                }
+            } else {
+                updateHasMoreBelow()
+            }
+        }
+
+        func remeasureIfNeeded() {
+            guard let scrollView,
+                  let textView,
+                  let textContainer = textView.textContainer,
+                  let layoutManager = textView.layoutManager else { return }
+
+            let availableWidth = scrollView.contentSize.width > 40 ? scrollView.contentSize.width : 344
+            let targetContainerWidth = max(120, availableWidth - textView.textContainerInset.width * 2)
+            if abs(textContainer.containerSize.width - targetContainerWidth) > 0.5 {
+                textContainer.containerSize = NSSize(width: targetContainerWidth, height: CGFloat.greatestFiniteMagnitude)
+            }
+            if abs(textView.frame.width - availableWidth) > 0.5 {
+                textView.frame.size.width = availableWidth
+            }
+
+            layoutManager.ensureLayout(for: textContainer)
+            let used = layoutManager.usedRect(for: textContainer)
+            let exactHeight = ceil(used.height + textView.textContainerInset.height * 2 + 2)
+            let clampedHeight = max(24, exactHeight)
+
+            if abs(textView.frame.height - clampedHeight) > 0.5 {
+                textView.frame.size.height = clampedHeight
+            }
+
+            if abs(clampedHeight - lastReportedHeight) > 1.0 {
+                lastReportedHeight = clampedHeight
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if abs(self.parent.measuredHeight - clampedHeight) > 1.0 {
+                        self.parent.measuredHeight = clampedHeight
+                    }
+                }
+            }
+        }
+
+        func updateHasMoreBelow() {
+            guard let scrollView, let doc = scrollView.documentView else { return }
+            let docHeight = doc.frame.height
+            let visibleMaxY = scrollView.documentVisibleRect.maxY
+            let more = (docHeight - visibleMaxY) > 4.0
+            if lastReportedHasMore != more {
+                lastReportedHasMore = more
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if self.parent.hasMoreBelow != more {
+                        self.parent.hasMoreBelow = more
+                    }
+                }
+            }
+        }
+    }
+}
+
+private final class AutoMeasuringScrollView: NSScrollView {
+    var onLayoutChanged: (() -> Void)?
+    private var lastSize: NSSize = .zero
+
+    override func layout() {
+        super.layout()
+        let size = contentSize
+        if abs(size.width - lastSize.width) > 0.5 || abs(size.height - lastSize.height) > 0.5 {
+            lastSize = size
+            onLayoutChanged?()
+        }
+    }
+}
+
 // MARK: - 菜单栏磨砂主视图
 
 struct StatusPopoverView: View {
@@ -908,6 +1116,11 @@ struct StatusPopoverView: View {
     @State private var moreButtonFrame: NSRect = .zero
     @State private var sourceButtonFrame: NSRect = .zero
     @State private var targetButtonFrame: NSRect = .zero
+    @State private var resultTextHeight: CGFloat = 24
+    @State private var resultHasMoreBelow: Bool = false
+
+    private let resultDefaultMaxHeight: CGFloat = 160
+    private let resultExpandedMaxHeight: CGFloat = 340
 
     private var isDark: Bool { colorScheme == .dark }
     private let palette: MorandiPalette = .oatCream
@@ -944,8 +1157,12 @@ struct StatusPopoverView: View {
             VStack(spacing: 10) {
                 headerBar
                 translationSection
-                dividerLine
-                clipboardSection
+                if viewModel.isResultExpanded && viewModel.translationResult != nil {
+                    Spacer(minLength: 0)
+                } else {
+                    dividerLine
+                    clipboardSection
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 11)
@@ -954,6 +1171,7 @@ struct StatusPopoverView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: viewModel.translationResult != nil)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: viewModel.translationError != nil)
+        .animation(.spring(response: 0.26, dampingFraction: 0.88), value: viewModel.isResultExpanded)
         .animation(.easeOut(duration: 0.16), value: viewModel.topStatusHint != nil)
         .animation(.easeOut(duration: 0.15), value: viewModel.isPinned)
         .animation(.easeOut(duration: 0.15), value: store.settings.capsuleVisible)
@@ -1307,15 +1525,36 @@ struct StatusPopoverView: View {
     }
 
     private func translationResultCard(_ result: TranslationResult) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            ScrollView {
-                Text(result.translatedText)
-                    .font(.system(size: 12.5, design: .rounded))
-                    .foregroundStyle(primaryText)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+        let isOverflowingDefault = resultTextHeight > resultDefaultMaxHeight + 4
+        let maxVisibleHeight = viewModel.isResultExpanded ? resultExpandedMaxHeight : resultDefaultMaxHeight
+        let viewportHeight = min(max(24, resultTextHeight), maxVisibleHeight)
+
+        return VStack(alignment: .leading, spacing: 7) {
+            TranslationOutputTextView(
+                text: result.translatedText,
+                textColor: NSColor(primaryText),
+                measuredHeight: $resultTextHeight,
+                hasMoreBelow: $resultHasMoreBelow
+            )
+            .frame(height: viewportHeight)
+            .mask(
+                VStack(spacing: 0) {
+                    Color.black
+                    if resultHasMoreBelow {
+                        LinearGradient(
+                            colors: [.black, .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 16)
+                    }
+                }
+            )
+            .onChange(of: resultTextHeight) { _, newHeight in
+                if viewModel.isResultExpanded && newHeight <= resultDefaultMaxHeight + 4 {
+                    viewModel.isResultExpanded = false
+                }
             }
-            .frame(minHeight: 22, maxHeight: 86)
 
             HStack(spacing: 6) {
                 // 复制译文：纯图标
@@ -1362,11 +1601,33 @@ struct StatusPopoverView: View {
                 }
                 .buttonStyle(.plain)
 
-                Spacer()
+                // 长译文展开 / 收起切换
+                if isOverflowingDefault || viewModel.isResultExpanded {
+                    Button {
+                        viewModel.isResultExpanded.toggle()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(viewModel.isResultExpanded ? "收起" : "展开")
+                                .font(.system(size: 11, weight: .medium, design: .rounded))
+                            Image(systemName: viewModel.isResultExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .foregroundStyle(accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(accentColor.opacity(isDark ? 0.20 : 0.13))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(viewModel.isResultExpanded ? "收起译文，恢复剪贴板列表" : "展开查看完整长译文")
+                }
+
+                Spacer(minLength: 4)
 
                 Text(result.directionDisplayText)
                     .font(.system(size: 10, weight: .medium, design: .rounded))
                     .foregroundStyle(secondaryText.opacity(0.85))
+                    .lineLimit(1)
             }
         }
         .padding(.horizontal, 10)
