@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var noteControllers: [UUID: StickyNoteWindowController] = [:]
     private var capsuleController: FlashCapsuleWindowController?
     private var statusPanelController: StatusPanelController?
+    private var translationSettingsController: TranslationSettingsWindowController?
     private var statusItem: NSStatusItem?
     private var hotKeyRef: EventHotKeyRef?
     private var activeHotkeyLabel: String = "⌥Space"
@@ -89,6 +90,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func toggleFlashCapsuleVoice() {
         capsuleController?.toggleVoiceRecording()
+    }
+
+    func openTranslationSettings() {
+        statusPanelController?.dismissIfUnpinned()
+        if translationSettingsController == nil {
+            translationSettingsController = TranslationSettingsWindowController(store: store)
+        }
+        translationSettingsController?.show()
     }
 
     // MARK: - 状态栏图标与菜单（左键磨砂弹窗 · 右键完整菜单）
@@ -227,6 +236,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         appearanceItem.submenu = appearanceSubmenu
         menu.addItem(appearanceItem)
 
+        let aiSettingsTitle: String
+        if let activeBadge = store.activeAIProviderBadge {
+            aiSettingsTitle = "AI 翻译设置（\(activeBadge)）…"
+        } else {
+            aiSettingsTitle = "AI 翻译设置…"
+        }
+        let aiSettingsItem = NSMenuItem(
+            title: aiSettingsTitle,
+            action: #selector(actionOpenTranslationSettings),
+            keyEquivalent: ""
+        )
+        aiSettingsItem.target = self
+        menu.addItem(aiSettingsItem)
+
         let launchItem = NSMenuItem(title: "开机自动启动", action: #selector(actionToggleLaunchAtLogin), keyEquivalent: "")
         launchItem.target = self
         launchItem.state = LaunchAtLoginManager.isEnabled ? .on : .off
@@ -307,6 +330,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func actionToggleLaunchAtLogin() {
         let next = !LaunchAtLoginManager.isEnabled
         LaunchAtLoginManager.setEnabled(next)
+    }
+
+    @objc private func actionOpenTranslationSettings() {
+        openTranslationSettings()
     }
 
     @objc private func actionQuit() {

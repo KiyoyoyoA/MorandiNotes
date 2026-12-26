@@ -106,6 +106,9 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
                 guard let self, !self.isPinned else { return }
                 self.hide(recordDismissTime: false)
             },
+            onRequestTranslationSettings: {
+                AppDelegate.shared?.openTranslationSettings()
+            },
             onSelectClipboardEntry: { [weak self] entry in
                 self?.handleSelectClipboardEntry(entry)
             },
@@ -204,6 +207,11 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
         viewModel.resetTransientUI()
     }
 
+    func dismissIfUnpinned() {
+        guard !isPinned else { return }
+        hide(recordDismissTime: false)
+    }
+
     private func togglePinned() {
         isPinned.toggle()
     }
@@ -268,12 +276,29 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
         }
 
         if let app = targetApp, !app.isTerminated {
+            if #available(macOS 14.0, *) {
+                NSApp.yieldActivation(to: app)
+            }
+            if !isPinned {
+                NSApp.deactivate()
+            }
             app.activate()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+
+            Task { @MainActor in
+                var waitedMs = 0
+                while NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier,
+                      waitedMs < 450 {
+                    try? await Task.sleep(nanoseconds: 25_000_000)
+                    waitedMs += 25
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
                 AutoPasteHelper.sendCommandV()
             }
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            if !isPinned {
+                NSApp.deactivate()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                 AutoPasteHelper.sendCommandV()
             }
         }
@@ -481,6 +506,7 @@ final class StatusPopoverViewModel: ObservableObject {
     @Published var isTranslating: Bool = false
     @Published var translationResult: TranslationResult?
     @Published var translationError: String?
+    @Published var lastTranslationError: TranslationError?
     @Published var searchText: String = ""
     @Published fileprivate var speakingRole: SpeechRole?
 
@@ -516,6 +542,10 @@ final class StatusPopoverViewModel: ObservableObject {
 
     var canSwapLanguages: Bool {
         sourceLanguage != .auto
+    }
+
+    var activeAIProviderBadge: String? {
+        store.activeAIProviderBadge
     }
 
     func requestInputFocus() {
@@ -664,6 +694,7 @@ final class StatusPopoverViewModel: ObservableObject {
         inputText = ""
         translationResult = nil
         translationError = nil
+        lastTranslationError = nil
         isResultExpanded = false
         isTranslating = false
         requestInputFocus()
@@ -679,15 +710,37 @@ final class StatusPopoverViewModel: ObservableObject {
         let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             translationResult = nil
-            translationError = "请输入或粘贴要翻译的文字"
+            let emptyError = TranslationError.emptyInput
+            lastTranslationError = emptyError
+            translationError = emptyError.errorDescription
             return
         }
 
         translateTask?.cancel()
         isTranslating = true
         translationError = nil
+        lastTranslationError = nil
         let selectedSource = sourceLanguage
         let selectedTarget = targetLanguage
+
+        let aiConfig = store.settings.aiTranslation
+        let apiKey: String?
+        if aiConfig.enabled {
+            let provider = aiConfig.activeProvider
+            let storedKey = TranslationKeychainStore.loadAPIKey(for: provider)
+            let trimmedModel = aiConfig.activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if storedKey == nil || trimmedModel.isEmpty {
+                isTranslating = false
+                translationResult = nil
+                let missingError = TranslationError.aiMissingConfig
+                lastTranslationError = missingError
+                translationError = missingError.errorDescription
+                return
+            }
+            apiKey = storedKey
+        } else {
+            apiKey = nil
+        }
 
         translateTask = Task { [weak self] in
             guard let self else { return }
@@ -695,11 +748,14 @@ final class StatusPopoverViewModel: ObservableObject {
                 let result = try await TranslationService.shared.translate(
                     trimmed,
                     source: selectedSource,
-                    target: selectedTarget
+                    target: selectedTarget,
+                    aiConfig: aiConfig,
+                    apiKey: apiKey
                 )
                 guard !Task.isCancelled else { return }
                 self.isTranslating = false
                 self.translationError = nil
+                self.lastTranslationError = nil
                 self.translationResult = result
                 self.clipboard.recordTranslation(source: result.sourceText, translated: result.translatedText)
             } catch is CancellationError {
@@ -708,7 +764,9 @@ final class StatusPopoverViewModel: ObservableObject {
                 guard !Task.isCancelled else { return }
                 self.isTranslating = false
                 self.translationResult = nil
-                self.translationError = (error as? LocalizedError)?.errorDescription
+                let resolvedError = (error as? TranslationError) ?? .serviceUnavailable
+                self.lastTranslationError = resolvedError
+                self.translationError = resolvedError.errorDescription
                     ?? "翻译服务暂时不可用，请稍后重试"
             }
         }
@@ -1109,6 +1167,7 @@ struct StatusPopoverView: View {
     var onRequestSourceLanguageMenu: (NSRect) -> Void
     var onRequestTargetLanguageMenu: (NSRect) -> Void
     var onRequestDismiss: () -> Void
+    var onRequestTranslationSettings: () -> Void
     var onSelectClipboardEntry: (ClipboardEntry) -> Void
     var onToggleAutoPaste: (Bool) -> Void
 
@@ -1193,18 +1252,50 @@ struct StatusPopoverView: View {
                 }
 
                 HStack(spacing: 6) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(accentColor.opacity(isDark ? 0.24 : 0.16))
-                            .frame(width: 22, height: 22)
-                        Image(systemName: "text.bubble.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(accentColor)
-                    }
+                    HStack(spacing: 6) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(accentColor.opacity(isDark ? 0.24 : 0.16))
+                                .frame(width: 22, height: 22)
+                            Image(systemName: "text.bubble.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(accentColor)
+                        }
 
-                    Text("速译")
-                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(primaryText)
+                        Text("速译")
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(primaryText)
+                    }
+                    .allowsHitTesting(false)
+
+                    if let badge = viewModel.activeAIProviderBadge {
+                        Button {
+                            onRequestTranslationSettings()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text(badge)
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(accentColor)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(accentColor.opacity(isDark ? 0.22 : 0.14))
+                            .clipShape(Capsule())
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    accentColor.opacity(isDark ? 0.34 : 0.26),
+                                    lineWidth: 0.75
+                                )
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .help("AI 翻译已启用（\(badge)）· 点击打开 AI 翻译设置")
+                    }
 
                     Spacer(minLength: 4)
 
@@ -1217,9 +1308,9 @@ struct StatusPopoverView: View {
                             .background(accentColor.opacity(isDark ? 0.22 : 0.14))
                             .clipShape(Capsule())
                             .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                            .allowsHitTesting(false)
                     }
                 }
-                .allowsHitTesting(false)
             }
             .frame(height: 25)
 
@@ -1512,7 +1603,26 @@ struct StatusPopoverView: View {
                 .font(.system(size: 11.5, design: .rounded))
                 .foregroundStyle(primaryText.opacity(0.9))
                 .lineLimit(2)
-            Spacer()
+            Spacer(minLength: 4)
+            if viewModel.lastTranslationError?.shouldSuggestSettings == true {
+                Button {
+                    onRequestTranslationSettings()
+                } label: {
+                    Text("翻译设置")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(roseAccent)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 3.5)
+                        .background(roseAccent.opacity(isDark ? 0.24 : 0.16))
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(roseAccent.opacity(0.36), lineWidth: 0.75)
+                        )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .help("打开 AI 翻译设置")
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)

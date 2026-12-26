@@ -16,16 +16,30 @@ enum AutoPasteHelper {
     }
 
     static func sendCommandV() {
-        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
-        let vKey = CGKeyCode(kVK_ANSI_V)
-        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: false) else {
-            return
+        DispatchQueue.global(qos: .userInteractive).async {
+            let source = CGEventSource(stateID: .hidSystemState)
+                ?? CGEventSource(stateID: .combinedSessionState)
+            guard let source else { return }
+            let commandKey = CGKeyCode(kVK_Command)
+            let vKey = CGKeyCode(kVK_ANSI_V)
+            guard let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: commandKey, keyDown: true),
+                  let vDown = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: true),
+                  let vUp = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: false),
+                  let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: commandKey, keyDown: false) else {
+                return
+            }
+            vDown.flags = .maskCommand
+            vUp.flags = .maskCommand
+            cmdUp.flags = []
+
+            cmdDown.post(tap: .cghidEventTap)
+            usleep(12_000)
+            vDown.post(tap: .cghidEventTap)
+            usleep(15_000)
+            vUp.post(tap: .cghidEventTap)
+            usleep(12_000)
+            cmdUp.post(tap: .cghidEventTap)
         }
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
     }
 }
 

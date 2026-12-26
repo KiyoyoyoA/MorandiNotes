@@ -315,6 +315,7 @@ struct AppSettings: Codable {
     var voiceCreatesNewNote: Bool = true
     var translationSourceLanguage: TranslationLanguage = .auto
     var translationTargetLanguage: TranslationLanguage = .systemDefault
+    var aiTranslation: AITranslationConfig = AITranslationConfig()
     var clipboardMaxCount: Int = 80
     var clipboardAutoPaste: Bool = false
 
@@ -327,6 +328,7 @@ struct AppSettings: Codable {
         case voiceCreatesNewNote
         case translationSourceLanguage
         case translationTargetLanguage
+        case aiTranslation
         case clipboardMaxCount
         case clipboardAutoPaste
     }
@@ -343,6 +345,7 @@ struct AppSettings: Codable {
         voiceCreatesNewNote = try c.decodeIfPresent(Bool.self, forKey: .voiceCreatesNewNote) ?? true
         translationSourceLanguage = try c.decodeIfPresent(TranslationLanguage.self, forKey: .translationSourceLanguage) ?? .auto
         translationTargetLanguage = try c.decodeIfPresent(TranslationLanguage.self, forKey: .translationTargetLanguage) ?? .systemDefault
+        aiTranslation = try c.decodeIfPresent(AITranslationConfig.self, forKey: .aiTranslation) ?? AITranslationConfig()
         let rawLimit = try c.decodeIfPresent(Int.self, forKey: .clipboardMaxCount) ?? 80
         clipboardMaxCount = min(max(rawLimit, 10), 500)
         clipboardAutoPaste = try c.decodeIfPresent(Bool.self, forKey: .clipboardAutoPaste) ?? false
@@ -358,6 +361,27 @@ final class NotesStore: ObservableObject {
     @Published var settings: AppSettings = AppSettings()
     @Published var activeEditingNoteID: UUID?
     @Published var recordingNoteID: UUID?
+    @Published var aiKeyConfiguredProviders: Set<AITranslationProvider> = []
+
+    var activeAIProviderBadge: String? {
+        let config = settings.aiTranslation
+        guard config.enabled else { return nil }
+        guard aiKeyConfiguredProviders.contains(config.activeProvider) else { return nil }
+        return config.activeProvider.shortName
+    }
+
+    func updateAIKeyPresence(_ present: Bool, for provider: AITranslationProvider) {
+        if present {
+            aiKeyConfiguredProviders.insert(provider)
+        } else {
+            aiKeyConfiguredProviders.remove(provider)
+        }
+    }
+
+    func syncAIKeyPresence(for provider: AITranslationProvider) {
+        let present = TranslationKeychainStore.hasAPIKey(for: provider)
+        updateAIKeyPresence(present, for: provider)
+    }
 
     private let notesFileURL: URL
     private let settingsFileURL: URL
@@ -379,6 +403,9 @@ final class NotesStore: ObservableObject {
         if let data = try? Data(contentsOf: settingsFileURL),
            let loadedSettings = try? decoder.decode(AppSettings.self, from: data) {
             self.settings = loadedSettings
+        }
+        if settings.aiTranslation.enabled {
+            syncAIKeyPresence(for: settings.aiTranslation.activeProvider)
         }
 
         if let data = try? Data(contentsOf: notesFileURL),

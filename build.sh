@@ -120,12 +120,19 @@ swiftc \
     -framework Speech \
     -framework Carbon \
     -framework ApplicationServices \
+    -framework Security \
     "$ROOT_DIR/Sources/"*.swift \
     -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
-echo "📦 组装 App Bundle 与本地免费自签名..."
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_ID="${CODESIGN_IDENTITY:--}"
+if [ "$SIGN_ID" = "-" ]; then
+    echo "📦 组装 App Bundle 与本地免费自签名（临时签名 -）..."
+    codesign --force --deep --sign - "$APP_BUNDLE"
+else
+    echo "📦 组装 App Bundle 并使用指定证书签名（${SIGN_ID}）..."
+    codesign --force --deep --sign "$SIGN_ID" "$APP_BUNDLE"
+fi
 
 rm -rf "$BUILD_TMP"
 echo "✅ 构建成功：$APP_BUNDLE"

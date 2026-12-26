@@ -84,10 +84,6 @@ enum TranslationLanguage: String, CaseIterable, Identifiable, Codable, Sendable 
         effectiveLanguage.rawValue
     }
 
-    var myMemoryCode: String {
-        effectiveLanguage.rawValue
-    }
-
     /// 根据当前系统首选语言映射为最匹配的目标语言（兜底英语）
     static func resolvedSystemLanguage(preferredLanguages: [String] = Locale.preferredLanguages) -> TranslationLanguage {
         guard let first = preferredLanguages.first?.lowercased(), !first.isEmpty else {
@@ -160,6 +156,25 @@ struct TranslationResult: Equatable, Sendable {
     let sourceLanguage: TranslationLanguage
     let targetLanguage: TranslationLanguage
     let usedFallback: Bool
+    let engineDisplayName: String?
+
+    init(
+        sourceText: String,
+        translatedText: String,
+        detectedSourceLanguage: String?,
+        sourceLanguage: TranslationLanguage,
+        targetLanguage: TranslationLanguage,
+        usedFallback: Bool,
+        engineDisplayName: String? = nil
+    ) {
+        self.sourceText = sourceText
+        self.translatedText = translatedText
+        self.detectedSourceLanguage = detectedSourceLanguage
+        self.sourceLanguage = sourceLanguage
+        self.targetLanguage = targetLanguage
+        self.usedFallback = usedFallback
+        self.engineDisplayName = engineDisplayName
+    }
 
     /// 用于译文卡片右下角展示的语言方向说明
     var directionDisplayText: String {
@@ -177,14 +192,26 @@ struct TranslationResult: Equatable, Sendable {
         } else {
             base = "译为\(targetName)"
         }
-        return usedFallback ? "\(base) · 备用" : base
+
+        if let engine = engineDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !engine.isEmpty {
+            return "\(base) · \(engine)"
+        }
+        if usedFallback {
+            return "\(base) · 免费备用"
+        }
+        return base
     }
 }
 
 /// 翻译错误（全部提供清晰易懂的中文提示，不暴露底层错误码）
-enum TranslationError: LocalizedError {
+enum TranslationError: LocalizedError, Equatable, Sendable {
     case emptyInput
     case networkUnavailable
+    case rateLimited
+    case aiMissingConfig
+    case aiAuthFailed
+    case aiModelOrEndpointInvalid(String)
+    case aiServiceError(String)
     case serviceUnavailable
 
     var errorDescription: String? {
@@ -193,13 +220,39 @@ enum TranslationError: LocalizedError {
             return "请输入或粘贴要翻译的文字"
         case .networkUnavailable:
             return "网络请求失败，请检查网络连接或代理后重试"
+        case .rateLimited:
+            return "当前网络触发了翻译接口限流，请稍后再试或配置 AI 翻译"
+        case .aiMissingConfig:
+            return "尚未填写 API Key 或模型名称，请先完成 AI 翻译设置"
+        case .aiAuthFailed:
+            return "API Key 无效或无权限，请检查 AI 翻译设置"
+        case .aiModelOrEndpointInvalid(let detail):
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "接口地址或模型无效" : "接口地址或模型无效：\(trimmed)"
+        case .aiServiceError(let detail):
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "AI 翻译异常" : "AI 翻译异常：\(trimmed)"
         case .serviceUnavailable:
             return "翻译服务暂时不可用，请稍后重试"
         }
     }
+
+    var shouldSuggestSettings: Bool {
+        switch self {
+        case .emptyInput, .networkUnavailable:
+            return false
+        case .rateLimited,
+             .aiMissingConfig,
+             .aiAuthFailed,
+             .aiModelOrEndpointInvalid,
+             .aiServiceError,
+             .serviceUnavailable:
+            return true
+        }
+    }
 }
 
-/// 免费在线翻译服务（支持多语言互译，主线路 Google 翻译 + 兜底 MyMemory，0 第三方依赖）
+/// 翻译服务（AI OpenAI 兼容主链路 + 加固后的免费在线三阶接力线路，0 第三方依赖）
 final class TranslationService: Sendable {
     static let shared = TranslationService()
 
@@ -207,22 +260,31 @@ final class TranslationService: Sendable {
 
     /// Google 单次请求安全 UTF-8 字节上限（分段翻译避免长文触发上游截断或超时）
     static let googleChunkMaxUTF8Bytes = 2400
-    /// MyMemory 免费接口单次查询限制为 500 字节，保留余量避免触发截断或报错
-    static let myMemoryChunkMaxUTF8Bytes = 420
+    /// AI 单次请求安全 UTF-8 字节上限
+    static let aiChunkMaxUTF8Bytes = 6000
+
+    private static let browserUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private static let browserAcceptLanguage = "zh-CN,zh;q=0.9,en;q=0.8"
 
     private init() {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 60
         config.waitsForConnectivity = false
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = URLSession(configuration: config)
     }
 
-    /// 执行多语言翻译（自动优先主线路，失败时自动切换兜底线路；长文按段落/句子智能分段避免截断）
+    /// 执行多语言翻译（启用 AI 时优先 AI 主链路，异常按配置回落免费在线；长文按段落/句子智能分段）
     func translate(
         _ text: String,
         source: TranslationLanguage = .auto,
-        target: TranslationLanguage = .systemDefault
+        target: TranslationLanguage = .systemDefault,
+        aiConfig: AITranslationConfig? = nil,
+        apiKey: String? = nil
     ) async throws -> TranslationResult {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -230,70 +292,94 @@ final class TranslationService: Sendable {
         }
 
         let effectiveSource = (source == .systemDefault) ? .auto : source
+        let systemDefaultTarget = (target == .systemDefault)
         var targetLang = target.effectiveLanguage
 
         // 智能防“翻了个寂寞”：仅当源语言为自动识别且目标语言为跟随系统默认时触发
-        if effectiveSource == .auto && target == .systemDefault {
+        if effectiveSource == .auto && systemDefaultTarget {
             if let heuristic = Self.detectLanguageHeuristically(for: trimmed),
                Self.isSameLanguageFamily(heuristic, targetLang) {
                 targetLang = (targetLang == .en) ? .zhCN : .en
             }
         }
 
-        do {
-            var result = try await translateWithGoogleChunked(
-                text: trimmed,
-                source: effectiveSource,
-                target: targetLang
-            )
+        if let aiConfig, aiConfig.enabled {
+            let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let trimmedModel = aiConfig.activeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedKey.isEmpty, !trimmedModel.isEmpty else {
+                throw TranslationError.aiMissingConfig
+            }
 
-            // 二次智能防同语种无意义翻译（覆盖法/德/西/意等拉丁字母语种）
-            if effectiveSource == .auto && target == .systemDefault,
-               let detected = TranslationLanguage.from(apiCode: result.detectedSourceLanguage),
-               Self.isSameLanguageFamily(detected, targetLang) {
-                let redirectedTarget: TranslationLanguage = (targetLang == .en) ? .zhCN : .en
-                if redirectedTarget != targetLang {
-                    result = try await translateWithGoogleChunked(
+            do {
+                return try await translateWithAIChunked(
+                    text: trimmed,
+                    source: effectiveSource,
+                    target: targetLang,
+                    systemDefaultTarget: systemDefaultTarget,
+                    config: aiConfig,
+                    model: trimmedModel,
+                    apiKey: trimmedKey
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let aiError as TranslationError {
+                switch aiError {
+                case .aiAuthFailed, .aiModelOrEndpointInvalid, .aiMissingConfig:
+                    throw aiError
+                default:
+                    guard aiConfig.fallbackToFreeOnline else { throw aiError }
+                    return try await runFreeOnlineTranslation(
                         text: trimmed,
                         source: effectiveSource,
-                        target: redirectedTarget
+                        target: targetLang,
+                        systemDefaultTarget: systemDefaultTarget,
+                        usedFallback: true
                     )
                 }
             }
-            return result
-        } catch {
-            let fallbackSource: TranslationLanguage = {
-                if effectiveSource != .auto {
-                    return effectiveSource.effectiveLanguage
-                }
-                return Self.detectLanguageHeuristically(for: trimmed) ?? (targetLang == .en ? .zhCN : .en)
-            }()
-
-            let fallbackTarget: TranslationLanguage = {
-                if effectiveSource == .auto && target == .systemDefault && Self.isSameLanguageFamily(fallbackSource, targetLang) {
-                    return (targetLang == .en) ? .zhCN : .en
-                }
-                return targetLang
-            }()
-
-            do {
-                return try await translateWithMyMemoryChunked(
-                    text: trimmed,
-                    source: fallbackSource,
-                    target: fallbackTarget
-                )
-            } catch let fallbackError as TranslationError {
-                throw fallbackError
-            } catch {
-                if Self.isLikelyNetworkError(error) {
-                    throw TranslationError.networkUnavailable
-                }
-                throw TranslationError.serviceUnavailable
-            }
         }
+
+        return try await runFreeOnlineTranslation(
+            text: trimmed,
+            source: effectiveSource,
+            target: targetLang,
+            systemDefaultTarget: systemDefaultTarget,
+            usedFallback: false
+        )
     }
 
-    // MARK: - 启发式语种识别（用于自动模式防同语种无意义翻译与 MyMemory 兜底）
+    /// 测试 AI 翻译连通性，返回一小段译文预览与耗时（毫秒）
+    func testAIConnection(
+        baseURL: String,
+        model: String,
+        apiKey: String
+    ) async throws -> (preview: String, latencyMs: Int) {
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedModel.isEmpty, !trimmedKey.isEmpty else {
+            throw TranslationError.aiMissingConfig
+        }
+        guard let endpoint = AITranslationConfig.normalizedChatCompletionsURL(from: baseURL) else {
+            throw TranslationError.aiModelOrEndpointInvalid("接口地址格式无效")
+        }
+
+        let messages: [[String: Any]] = [
+            ["role": "system", "content": "你是专业翻译引擎。请将用户提供的文本翻译为简体中文，只输出译文正文，不要添加任何前缀、解释、引号或 Markdown 代码块包裹。"],
+            ["role": "user", "content": "Hello, world!"]
+        ]
+        let startedAt = Date()
+        let content = try await performAIChatCompletion(
+            endpoint: endpoint,
+            model: trimmedModel,
+            apiKey: trimmedKey,
+            messages: messages
+        )
+        let latencyMs = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
+        let preview = String(content.prefix(120))
+        return (preview, latencyMs)
+    }
+
+    // MARK: - 启发式语种识别（用于自动模式防同语种无意义翻译）
 
     static func isSameLanguageFamily(_ lhs: TranslationLanguage, _ rhs: TranslationLanguage) -> Bool {
         let a = lhs.effectiveLanguage
@@ -571,17 +657,290 @@ final class TranslationService: Sendable {
         return result
     }
 
-    // MARK: - 主线路：Google 免费翻译接口（长文本自动分段翻译）
+    // MARK: - AI 主链路（OpenAI Chat Completions 兼容）
 
-    private func translateWithGoogleChunked(
+    static func buildAISystemPrompt(target: TranslationLanguage, autoPairMode: Bool) -> String {
+        var prompt = """
+        你是专业翻译引擎。请将用户提供的文本翻译为\(target.displayName)。
+
+        要求：
+        - 只输出译文正文，不要添加任何前缀、解释、注释、引号或 Markdown 代码块包裹。
+        - 准确保留原文的换行、段落、列表、代码、URL、数字和专有名词。
+        """
+        if autoPairMode {
+            prompt += "\n- 当前为自动识别源语言且目标语言跟随系统：如果原文本身已经是目标语言，请不要原样返回，而是自动改为互译——中文译为英语，英语译为简体中文；其他语言默认译为简体中文。"
+        }
+        return prompt
+    }
+
+    private func translateWithAIChunked(
         text: String,
         source: TranslationLanguage,
-        target: TranslationLanguage
+        target: TranslationLanguage,
+        systemDefaultTarget: Bool,
+        config: AITranslationConfig,
+        model: String,
+        apiKey: String
+    ) async throws -> TranslationResult {
+        let rawBase = config.baseURL(for: config.activeProvider)
+        guard let endpoint = AITranslationConfig.normalizedChatCompletionsURL(from: rawBase) else {
+            throw TranslationError.aiModelOrEndpointInvalid("接口地址格式无效")
+        }
+
+        let systemPrompt = Self.buildAISystemPrompt(
+            target: target,
+            autoPairMode: source == .auto && systemDefaultTarget
+        )
+        let chunks = Self.splitIntoChunks(text, maxUTF8Bytes: Self.aiChunkMaxUTF8Bytes)
+        var assembled = ""
+
+        for chunk in chunks {
+            try Task.checkCancellation()
+            let trimmedChunk = chunk.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedChunk.isEmpty {
+                assembled += chunk.text + chunk.trailingSeparator
+                continue
+            }
+
+            let messages: [[String: Any]] = [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": chunk.text]
+            ]
+            let translated = try await performAIChatCompletion(
+                endpoint: endpoint,
+                model: model,
+                apiKey: apiKey,
+                messages: messages
+            )
+            try Task.checkCancellation()
+            assembled += translated + chunk.trailingSeparator
+        }
+
+        let finalTranslated = assembled.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !finalTranslated.isEmpty else {
+            throw TranslationError.aiServiceError("返回内容为空")
+        }
+
+        let detected: String?
+        if source == .auto {
+            detected = Self.detectLanguageHeuristically(for: text)?.rawValue
+        } else {
+            detected = source.googleCode
+        }
+
+        return TranslationResult(
+            sourceText: text,
+            translatedText: finalTranslated,
+            detectedSourceLanguage: detected,
+            sourceLanguage: source,
+            targetLanguage: target,
+            usedFallback: false,
+            engineDisplayName: config.activeProvider.shortName
+        )
+    }
+
+    private func performAIChatCompletion(
+        endpoint: URL,
+        model: String,
+        apiKey: String,
+        messages: [[String: Any]]
+    ) async throws -> String {
+        // 严格遵守 OpenAI Chat Completions 协议：仅传 model / messages / stream，不传采样参数
+        let payload: [String: Any] = [
+            "model": model,
+            "messages": messages,
+            "stream": false
+        ]
+        let bodyData: Data
+        do {
+            bodyData = try JSONSerialization.data(withJSONObject: payload, options: [])
+        } catch {
+            throw TranslationError.aiServiceError("请求构造失败")
+        }
+
+        var request = URLRequest(url: endpoint, timeoutInterval: 30)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        if endpoint.host?.lowercased().contains("openrouter.ai") == true {
+            request.setValue("MorandiNotes", forHTTPHeaderField: "X-Title")
+        }
+        request.httpBody = bodyData
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain {
+                switch nsError.code {
+                case NSURLErrorCancelled:
+                    throw CancellationError()
+                case NSURLErrorTimedOut:
+                    throw TranslationError.aiServiceError("请求超时")
+                default:
+                    throw TranslationError.networkUnavailable
+                }
+            }
+            throw TranslationError.aiServiceError("请求失败")
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw TranslationError.aiServiceError("响应异常")
+        }
+
+        switch http.statusCode {
+        case 200...299:
+            return try Self.parseAIChatCompletion(data: data)
+        case 401, 403:
+            throw TranslationError.aiAuthFailed
+        case 400, 404:
+            let detail = Self.extractAIErrorMessage(data: data) ?? "HTTP \(http.statusCode)"
+            throw TranslationError.aiModelOrEndpointInvalid(Self.briefDetail(detail))
+        case 429:
+            throw TranslationError.aiServiceError("请求过于频繁（HTTP 429）")
+        default:
+            let codeText = "HTTP \(http.statusCode)"
+            if let detail = Self.extractAIErrorMessage(data: data) {
+                throw TranslationError.aiServiceError("\(Self.briefDetail(detail))（\(codeText)）")
+            }
+            throw TranslationError.aiServiceError("服务异常（\(codeText)）")
+        }
+    }
+
+    static func parseAIChatCompletion(data: Data) throws -> String {
+        guard let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            throw TranslationError.aiServiceError("响应解析失败")
+        }
+
+        if let choices = root["choices"] as? [[String: Any]], let first = choices.first {
+            if let message = first["message"] as? [String: Any] {
+                if let contentString = message["content"] as? String {
+                    let cleaned = cleanAIContent(contentString)
+                    if !cleaned.isEmpty { return cleaned }
+                } else if let contentParts = message["content"] as? [Any] {
+                    var pieces: [String] = []
+                    for part in contentParts {
+                        if let text = part as? String {
+                            pieces.append(text)
+                        } else if let dict = part as? [String: Any] {
+                            if let text = dict["text"] as? String {
+                                pieces.append(text)
+                            } else if let text = dict["content"] as? String {
+                                pieces.append(text)
+                            }
+                        }
+                    }
+                    let cleaned = cleanAIContent(pieces.joined())
+                    if !cleaned.isEmpty { return cleaned }
+                }
+            }
+            if let fallbackText = first["text"] as? String {
+                let cleaned = cleanAIContent(fallbackText)
+                if !cleaned.isEmpty { return cleaned }
+            }
+        }
+
+        if let detail = extractAIErrorMessage(data: data) {
+            throw TranslationError.aiServiceError(briefDetail(detail))
+        }
+        throw TranslationError.aiServiceError("响应解析失败")
+    }
+
+    static func cleanAIContent(_ raw: String) -> String {
+        var text = raw.replacingOccurrences(
+            of: "(?is)<think>.*?</think>",
+            with: "",
+            options: .regularExpression
+        )
+        if let openRange = text.range(of: "<think>", options: [.caseInsensitive]) {
+            text = String(text[..<openRange.lowerBound])
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func extractAIErrorMessage(data: Data) -> String? {
+        if let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
+            if let errorDict = root["error"] as? [String: Any],
+               let message = errorDict["message"] as? String, !message.isEmpty {
+                return message
+            }
+            if let message = root["error"] as? String, !message.isEmpty {
+                return message
+            }
+            if let message = root["message"] as? String, !message.isEmpty {
+                return message
+            }
+            if let detail = root["detail"] as? String, !detail.isEmpty {
+                return detail
+            }
+            return nil
+        }
+        if let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty {
+            return text
+        }
+        return nil
+    }
+
+    static func briefDetail(_ raw: String, maxLength: Int = 120) -> String {
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if collapsed.count <= maxLength {
+            return collapsed
+        }
+        return String(collapsed.prefix(maxLength)) + "…"
+    }
+
+    // MARK: - 免费在线加固线路（三阶接力）
+
+    private func runFreeOnlineTranslation(
+        text: String,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        systemDefaultTarget: Bool,
+        usedFallback: Bool
+    ) async throws -> TranslationResult {
+        var result = try await translateWithFreeOnlineChunked(
+            text: text,
+            source: source,
+            target: target,
+            usedFallback: usedFallback
+        )
+
+        // 二次智能防同语种无意义翻译（覆盖法/德/西/意等拉丁字母语种）
+        if source == .auto && systemDefaultTarget,
+           let detected = TranslationLanguage.from(apiCode: result.detectedSourceLanguage),
+           Self.isSameLanguageFamily(detected, target) {
+            let redirectedTarget: TranslationLanguage = (target == .en) ? .zhCN : .en
+            if redirectedTarget != target {
+                result = try await translateWithFreeOnlineChunked(
+                    text: text,
+                    source: source,
+                    target: redirectedTarget,
+                    usedFallback: usedFallback
+                )
+            }
+        }
+        return result
+    }
+
+    private func translateWithFreeOnlineChunked(
+        text: String,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        usedFallback: Bool
     ) async throws -> TranslationResult {
         let chunks = Self.splitIntoChunks(text, maxUTF8Bytes: Self.googleChunkMaxUTF8Bytes)
         let targetCode = target.googleCode
         var activeSourceCode = (source == .auto) ? "auto" : source.googleCode
-        var firstDetectedLang: String? = (source == .auto) ? nil : activeSourceCode
+        var firstDetectedLang: String? = (source == .auto) ? nil : source.googleCode
         var assembled = ""
 
         for (index, chunk) in chunks.enumerated() {
@@ -592,7 +951,7 @@ final class TranslationService: Sendable {
                 continue
             }
 
-            let parsed = try await translateWithGoogleSingleChunkWithRetry(
+            let parsed = try await translateWithFreeRelaySingleChunk(
                 text: chunk.text,
                 sourceCode: activeSourceCode,
                 targetCode: targetCode
@@ -618,97 +977,196 @@ final class TranslationService: Sendable {
             detectedSourceLanguage: firstDetectedLang,
             sourceLanguage: source,
             targetLanguage: target,
-            usedFallback: false
+            usedFallback: usedFallback,
+            engineDisplayName: nil
         )
     }
 
-    private func translateWithGoogleSingleChunkWithRetry(
+    /// 单块三阶接力：gtx → clients5 dict-chrome-ex → 延迟 0.6s 后 at
+    private func translateWithFreeRelaySingleChunk(
         text: String,
         sourceCode: String,
         targetCode: String
     ) async throws -> (translatedText: String, detectedLang: String?) {
-        var lastError: Error?
-        for attempt in 0..<2 {
-            try Task.checkCancellation()
-            do {
-                return try await translateWithGoogleSingleChunk(
-                    text: text,
-                    sourceCode: sourceCode,
-                    targetCode: targetCode
-                )
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                lastError = error
-                if attempt == 0 {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                }
-            }
+        var recordedErrors: [TranslationError] = []
+
+        do {
+            return try await requestGoogleSingleChunk(
+                text: text,
+                sourceCode: sourceCode,
+                targetCode: targetCode,
+                client: "gtx"
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as TranslationError {
+            recordedErrors.append(error)
         }
-        throw lastError ?? TranslationError.serviceUnavailable
+
+        do {
+            return try await requestGoogleClients5Chunk(
+                text: text,
+                sourceCode: sourceCode,
+                targetCode: targetCode
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as TranslationError {
+            recordedErrors.append(error)
+        }
+
+        try Task.checkCancellation()
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        try Task.checkCancellation()
+
+        do {
+            return try await requestGoogleSingleChunk(
+                text: text,
+                sourceCode: sourceCode,
+                targetCode: targetCode,
+                client: "at"
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as TranslationError {
+            recordedErrors.append(error)
+        }
+
+        if recordedErrors.contains(.rateLimited) {
+            throw TranslationError.rateLimited
+        }
+        if let networkError = recordedErrors.first(where: { $0 == .networkUnavailable }) {
+            throw networkError
+        }
+        throw recordedErrors.last ?? TranslationError.serviceUnavailable
     }
 
-    private func translateWithGoogleSingleChunk(
+    private func requestGoogleSingleChunk(
         text: String,
         sourceCode: String,
-        targetCode: String
+        targetCode: String,
+        client: String
     ) async throws -> (translatedText: String, detectedLang: String?) {
+        let useGET = text.utf8.count <= 450 && !text.contains("+")
         let request: URLRequest
-        if text.utf8.count <= 450,
-           !text.contains("+"),
-           let url = buildGoogleGETURL(text: text, sourceCode: sourceCode, targetCode: targetCode) {
+
+        if useGET {
+            var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")
+            components?.queryItems = [
+                URLQueryItem(name: "client", value: client),
+                URLQueryItem(name: "sl", value: sourceCode),
+                URLQueryItem(name: "tl", value: targetCode),
+                URLQueryItem(name: "dt", value: "t"),
+                URLQueryItem(name: "q", value: text)
+            ]
+            guard let url = components?.url else {
+                throw TranslationError.serviceUnavailable
+            }
             var req = URLRequest(url: url, timeoutInterval: 15)
             req.httpMethod = "GET"
-            req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            applyBrowserHeaders(to: &req)
             request = req
         } else {
-            var comps = URLComponents(string: "https://translate.googleapis.com/translate_a/single")
-            comps?.queryItems = [
-                URLQueryItem(name: "client", value: "gtx"),
+            var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")
+            components?.queryItems = [
+                URLQueryItem(name: "client", value: client),
                 URLQueryItem(name: "sl", value: sourceCode),
                 URLQueryItem(name: "tl", value: targetCode),
                 URLQueryItem(name: "dt", value: "t")
             ]
-            guard let url = comps?.url else {
+            guard let url = components?.url else {
                 throw TranslationError.serviceUnavailable
             }
             var req = URLRequest(url: url, timeoutInterval: 15)
             req.httpMethod = "POST"
             req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-            req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-            let encoded = Self.formURLEncoded(text)
-            req.httpBody = "q=\(encoded)".data(using: .utf8)
+            applyBrowserHeaders(to: &req)
+            req.httpBody = "q=\(Self.formURLEncoded(text))".data(using: .utf8)
             request = req
         }
 
+        let data = try await performFreeRequest(request)
+        return try Self.parseGoogleResponse(data: data)
+    }
+
+    private func requestGoogleClients5Chunk(
+        text: String,
+        sourceCode: String,
+        targetCode: String
+    ) async throws -> (translatedText: String, detectedLang: String?) {
+        let useGET = text.utf8.count <= 450 && !text.contains("+")
+        let request: URLRequest
+
+        if useGET {
+            var components = URLComponents(string: "https://clients5.google.com/translate_a/t")
+            components?.queryItems = [
+                URLQueryItem(name: "client", value: "dict-chrome-ex"),
+                URLQueryItem(name: "sl", value: sourceCode),
+                URLQueryItem(name: "tl", value: targetCode),
+                URLQueryItem(name: "q", value: text)
+            ]
+            guard let url = components?.url else {
+                throw TranslationError.serviceUnavailable
+            }
+            var req = URLRequest(url: url, timeoutInterval: 15)
+            req.httpMethod = "GET"
+            applyBrowserHeaders(to: &req)
+            request = req
+        } else {
+            var components = URLComponents(string: "https://clients5.google.com/translate_a/t")
+            components?.queryItems = [
+                URLQueryItem(name: "client", value: "dict-chrome-ex")
+            ]
+            guard let url = components?.url else {
+                throw TranslationError.serviceUnavailable
+            }
+            var req = URLRequest(url: url, timeoutInterval: 15)
+            req.httpMethod = "POST"
+            req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            applyBrowserHeaders(to: &req)
+            let body = "sl=\(Self.formURLEncoded(sourceCode))&tl=\(Self.formURLEncoded(targetCode))&q=\(Self.formURLEncoded(text))"
+            req.httpBody = body.data(using: .utf8)
+            request = req
+        }
+
+        let data = try await performFreeRequest(request)
+        return try Self.parseGoogleClients5Response(data: data)
+    }
+
+    private func applyBrowserHeaders(to request: inout URLRequest) {
+        request.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.browserAcceptLanguage, forHTTPHeaderField: "Accept-Language")
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+    }
+
+    private func performFreeRequest(_ request: URLRequest) async throws -> Data {
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+                throw CancellationError()
+            }
             if Self.isLikelyNetworkError(error) {
                 throw TranslationError.networkUnavailable
             }
             throw TranslationError.serviceUnavailable
         }
 
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        guard let http = response as? HTTPURLResponse else {
             throw TranslationError.serviceUnavailable
         }
-
-        return try Self.parseGoogleResponse(data: data)
-    }
-
-    private func buildGoogleGETURL(text: String, sourceCode: String, targetCode: String) -> URL? {
-        var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")
-        components?.queryItems = [
-            URLQueryItem(name: "client", value: "gtx"),
-            URLQueryItem(name: "sl", value: sourceCode),
-            URLQueryItem(name: "tl", value: targetCode),
-            URLQueryItem(name: "dt", value: "t"),
-            URLQueryItem(name: "q", value: text)
-        ]
-        return components?.url
+        if http.statusCode == 429 {
+            throw TranslationError.rateLimited
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw TranslationError.serviceUnavailable
+        }
+        return data
     }
 
     static func parseGoogleResponse(data: Data) throws -> (translatedText: String, detectedLang: String?) {
@@ -737,94 +1195,54 @@ final class TranslationService: Sendable {
         return (merged, detectedLang)
     }
 
-    // MARK: - 兜底线路：MyMemory 免费翻译接口（按 420 字节自动分段，不再硬截断 480 字符）
+    /// 兼容 `[["译文", "en"]]`、`["译文"]` 及多句嵌套数组
+    static func parseGoogleClients5Response(data: Data) throws -> (translatedText: String, detectedLang: String?) {
+        guard let root = try? JSONSerialization.jsonObject(with: data, options: []),
+              let rootArray = root as? [Any] else {
+            throw TranslationError.serviceUnavailable
+        }
 
-    private func translateWithMyMemoryChunked(
-        text: String,
-        source: TranslationLanguage,
-        target: TranslationLanguage
-    ) async throws -> TranslationResult {
-        let chunks = Self.splitIntoChunks(text, maxUTF8Bytes: Self.myMemoryChunkMaxUTF8Bytes)
-        let sourceCode = source.myMemoryCode
-        let targetCode = target.myMemoryCode
-        var assembled = ""
+        var pieces: [String] = []
+        var detectedLang: String?
 
-        for chunk in chunks {
-            try Task.checkCancellation()
-            let trimmedChunk = chunk.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmedChunk.isEmpty {
-                assembled += chunk.text + chunk.trailingSeparator
-                continue
+        func collectLeaf(_ leaf: [Any]) {
+            guard let first = leaf.first as? String else { return }
+            if leaf.count >= 2,
+               detectedLang == nil,
+               let candidate = leaf[1] as? String,
+               TranslationLanguage.from(apiCode: candidate) != nil {
+                detectedLang = candidate
             }
-
-            var components = URLComponents(string: "https://api.mymemory.translated.net/get")
-            components?.queryItems = [
-                URLQueryItem(name: "q", value: chunk.text),
-                URLQueryItem(name: "langpair", value: "\(sourceCode)|\(targetCode)")
-            ]
-            guard let url = components?.url else {
-                throw TranslationError.serviceUnavailable
+            if !first.isEmpty {
+                pieces.append(first)
             }
+        }
 
-            var request = URLRequest(url: url, timeoutInterval: 15)
-            request.httpMethod = "GET"
-
-            let data: Data
-            let response: URLResponse
-            do {
-                (data, response) = try await session.data(for: request)
-            } catch {
-                if Self.isLikelyNetworkError(error) {
-                    throw TranslationError.networkUnavailable
+        func walk(_ node: Any) {
+            guard let array = node as? [Any], !array.isEmpty else { return }
+            let hasNestedArray = array.contains { $0 is [Any] }
+            if hasNestedArray {
+                for child in array where child is [Any] {
+                    walk(child)
                 }
-                throw TranslationError.serviceUnavailable
+            } else if array.first is String {
+                collectLeaf(array)
+            } else {
+                for child in array {
+                    if let str = child as? String, !str.isEmpty {
+                        pieces.append(str)
+                    }
+                }
             }
-
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                throw TranslationError.serviceUnavailable
-            }
-
-            let translated = try Self.parseMyMemoryResponse(data: data)
-            assembled += translated + chunk.trailingSeparator
         }
 
-        let finalTranslated = assembled.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !finalTranslated.isEmpty else {
+        walk(rootArray)
+
+        let merged = pieces.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !merged.isEmpty else {
             throw TranslationError.serviceUnavailable
         }
-
-        return TranslationResult(
-            sourceText: text,
-            translatedText: finalTranslated,
-            detectedSourceLanguage: sourceCode,
-            sourceLanguage: source,
-            targetLanguage: target,
-            usedFallback: true
-        )
-    }
-
-    static func parseMyMemoryResponse(data: Data) throws -> String {
-        guard let root = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
-            throw TranslationError.serviceUnavailable
-        }
-
-        if let status = root["responseStatus"] as? Int, status != 200 {
-            throw TranslationError.serviceUnavailable
-        }
-        if let statusStr = root["responseStatus"] as? String, Int(statusStr) != 200 {
-            throw TranslationError.serviceUnavailable
-        }
-
-        guard let responseData = root["responseData"] as? [String: Any],
-              let text = responseData["translatedText"] as? String else {
-            throw TranslationError.serviceUnavailable
-        }
-
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.isEmpty || cleaned.uppercased().contains("MYMEMORY WARNING") {
-            throw TranslationError.serviceUnavailable
-        }
-        return cleaned
+        return (merged, detectedLang)
     }
 
     // MARK: - Helpers
