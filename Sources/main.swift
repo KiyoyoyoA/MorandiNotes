@@ -1,11 +1,52 @@
 import AppKit
 import SwiftUI
 import Carbon
+import Darwin
+
+final class SingleInstanceLock {
+    private let fd: Int32
+
+    private init(fd: Int32) {
+        self.fd = fd
+    }
+
+    deinit {
+        close(fd)
+    }
+
+    static func acquire() -> SingleInstanceLock? {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let directory = appSupport.appendingPathComponent("MorandiNotes", isDirectory: true)
+        if !fm.fileExists(atPath: directory.path) {
+            do {
+                try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            } catch {
+                return nil
+            }
+        }
+        let path = directory.appendingPathComponent(".instance.lock").path
+        let fd = open(path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return nil }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            close(fd)
+            return nil
+        }
+        let pidText = "\(getpid())\n"
+        _ = ftruncate(fd, 0)
+        _ = lseek(fd, 0, SEEK_SET)
+        _ = pidText.withCString { write(fd, $0, strlen($0)) }
+        return SingleInstanceLock(fd: fd)
+    }
+}
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     static weak var shared: AppDelegate?
 
+    private let instanceLock: SingleInstanceLock
     private let store = NotesStore.shared
     private let clipboard = ClipboardManager.shared
     private var noteControllers: [UUID: StickyNoteWindowController] = [:]
@@ -15,6 +56,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var hotKeyRef: EventHotKeyRef?
     private var activeHotkeyLabel: String = "⌥Space"
+
+    init(instanceLock: SingleInstanceLock) {
+        self.instanceLock = instanceLock
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -425,8 +471,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 // 启动 App
 MainActor.assumeIsolated {
+    guard let instanceLock = SingleInstanceLock.acquire() else {
+        exit(0)
+    }
     let app = NSApplication.shared
-    let delegate = AppDelegate()
+    let delegate = AppDelegate(instanceLock: instanceLock)
     app.delegate = delegate
     app.run()
 }
