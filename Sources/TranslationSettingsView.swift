@@ -20,26 +20,37 @@ final class TranslationSettingsWindowController: NSObject, NSWindowDelegate {
     private let store: NotesStore
     private var localKeyMonitor: Any?
 
-    private let panelSize = NSSize(width: 432, height: 416)
+    private let contentSize = NSSize(width: 432, height: 416)
+    static let shadowInset: CGFloat = 8
+    private var panelSize: NSSize {
+        NSSize(
+            width: contentSize.width + Self.shadowInset * 2,
+            height: contentSize.height + Self.shadowInset * 2
+        )
+    }
 
     init(store: NotesStore) {
         self.store = store
+        let totalSize = NSSize(
+            width: contentSize.width + Self.shadowInset * 2,
+            height: contentSize.height + Self.shadowInset * 2
+        )
         let panel = TranslationSettingsPanel(
-            contentRect: NSRect(origin: .zero, size: panelSize),
+            contentRect: NSRect(origin: .zero, size: totalSize),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.worksWhenModal = true
         panel.collectionBehavior = [.moveToActiveSpace, .transient]
-        panel.minSize = panelSize
-        panel.maxSize = panelSize
+        panel.minSize = totalSize
+        panel.maxSize = totalSize
 
         self.panel = panel
         super.init()
@@ -168,9 +179,10 @@ struct TranslationSettingsView: View {
         ZStack {
             MorandiGlassBackground(
                 palette: palette,
-                opacityLevel: isDark ? 0.58 : 0.66,
-                cornerRadius: 16,
-                showLightOuterHairline: true
+                opacityLevel: isDark ? 0.50 : 0.52,
+                cornerRadius: 22,
+                showLightOuterHairline: true,
+                preset: .noteLuminous
             )
 
             VStack(spacing: 0) {
@@ -207,7 +219,7 @@ struct TranslationSettingsView: View {
             }
         }
         .frame(width: 432, height: 416)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(TranslationSettingsWindowController.shadowInset)
         .onAppear {
             loadDraft(for: selectedProvider)
         }
@@ -789,14 +801,14 @@ struct TranslationSettingsView: View {
 
     private func surfaceFill(strong: Bool) -> Color {
         if isDark {
-            return Color.white.opacity(strong ? 0.08 : 0.06)
+            return Color.white.opacity(strong ? 0.08 : 0.055)
         } else {
-            return Color.white.opacity(strong ? 0.52 : 0.36)
+            return Color.white.opacity(strong ? 0.44 : 0.30)
         }
     }
 
     private var hairlineBorderColor: Color {
-        Color.white.opacity(isDark ? 0.13 : 0.65)
+        Color.white.opacity(isDark ? 0.12 : 0.56)
     }
 }
 

@@ -108,6 +108,7 @@ SDK_PATH="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
 if [ ! -d "$SDK_PATH" ]; then
     SDK_PATH="$(xcrun --show-sdk-path)"
 fi
+echo "   使用 SDK：$SDK_PATH"
 
 swiftc \
     -O \
@@ -125,12 +126,17 @@ swiftc \
     -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
-SIGN_ID="${CODESIGN_IDENTITY:--}"
+if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+    SIGN_ID="$CODESIGN_IDENTITY"
+else
+    AUTO_LOCAL_CERT="$(security find-identity -p codesigning 2>/dev/null | sed -n 's/.*"\(.*LocalDev.*\)".*/\1/p' | head -n 1 || true)"
+    SIGN_ID="${AUTO_LOCAL_CERT:--}"
+fi
 if [ "$SIGN_ID" = "-" ]; then
     echo "📦 组装 App Bundle 与本地免费自签名（临时签名 -）..."
     codesign --force --deep --sign - "$APP_BUNDLE"
 else
-    echo "📦 组装 App Bundle 并使用指定证书签名（${SIGN_ID}）..."
+    echo "📦 组装 App Bundle 并使用本地开发证书签名（${SIGN_ID}）..."
     codesign --force --deep --sign "$SIGN_ID" "$APP_BUNDLE"
 fi
 

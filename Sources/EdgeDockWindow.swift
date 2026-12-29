@@ -139,7 +139,12 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        // macOS 26+ 使用原生 NSGlassEffectView，关闭旧版 WindowServer 阴影以彻底消除四角灰方框重影
+        if #available(macOS 26.0, *) {
+            panel.hasShadow = false
+        } else {
+            panel.hasShadow = true
+        }
         panel.isMovable = false
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
@@ -668,7 +673,12 @@ final class StickyNoteWindowController: NSObject, NSWindowDelegate {
         }
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        // macOS 26+ 使用原生 NSGlassEffectView，关闭旧版 WindowServer 阴影以彻底消除四角灰方框重影
+        if #available(macOS 26.0, *) {
+            panel.hasShadow = false
+        } else {
+            panel.hasShadow = true
+        }
     }
 
     private func animateFrame(_ target: NSRect, animated: Bool = true, duration: TimeInterval = 0.22) {

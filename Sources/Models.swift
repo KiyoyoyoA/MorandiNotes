@@ -35,7 +35,7 @@ enum MorandiPalette: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    /// 磨砂毛玻璃之上叠加的莫兰迪氛围层颜色（随日夜模式切换）
+    /// 磨砂毛玻璃之上叠加的莫兰迪氛围层颜色（随日夜模式切换，兼容旧版 macOS 回退）
     func tintColor(isDark: Bool) -> Color {
         if isDark {
             switch self {
@@ -58,18 +58,64 @@ enum MorandiPalette: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    /// 主文字颜色
+    /// 专供 macOS 26+ NSGlassEffectView(.clear) 的光学染色（去白粉灰感，透出干净彩色琉璃光）
+    func opticalGlassTintColor(isDark: Bool) -> NSColor {
+        if isDark {
+            switch self {
+            case .oatCream:      return NSColor(red: 0.44, green: 0.39, blue: 0.31, alpha: 1.0)
+            case .mistBlue:      return NSColor(red: 0.24, green: 0.41, blue: 0.56, alpha: 1.0)
+            case .dustyRose:     return NSColor(red: 0.54, green: 0.31, blue: 0.35, alpha: 1.0)
+            case .sageGreen:     return NSColor(red: 0.28, green: 0.45, blue: 0.33, alpha: 1.0)
+            case .warmTaupe:     return NSColor(red: 0.47, green: 0.36, blue: 0.28, alpha: 1.0)
+            case .mutedLavender: return NSColor(red: 0.39, green: 0.33, blue: 0.54, alpha: 1.0)
+            }
+        } else {
+            switch self {
+            case .oatCream:      return NSColor(red: 0.87, green: 0.81, blue: 0.72, alpha: 1.0)
+            case .mistBlue:      return NSColor(red: 0.50, green: 0.68, blue: 0.82, alpha: 1.0)
+            case .dustyRose:     return NSColor(red: 0.83, green: 0.59, blue: 0.62, alpha: 1.0)
+            case .sageGreen:     return NSColor(red: 0.56, green: 0.73, blue: 0.59, alpha: 1.0)
+            case .warmTaupe:     return NSColor(red: 0.77, green: 0.66, blue: 0.56, alpha: 1.0)
+            case .mutedLavender: return NSColor(red: 0.68, green: 0.63, blue: 0.82, alpha: 1.0)
+            }
+        }
+    }
+
+    /// 专供 macOS 26+ NSGlassEffectView(.regular) 的莫兰迪轻薄柔光罩色（低饱和奶雾质感，不闷不灰）
+    func luminousGlazeColor(isDark: Bool) -> Color {
+        if isDark {
+            switch self {
+            case .oatCream:      return Color(red: 0.26, green: 0.23, blue: 0.19)
+            case .mistBlue:      return Color(red: 0.15, green: 0.23, blue: 0.31)
+            case .dustyRose:     return Color(red: 0.29, green: 0.18, blue: 0.21)
+            case .sageGreen:     return Color(red: 0.17, green: 0.25, blue: 0.20)
+            case .warmTaupe:     return Color(red: 0.27, green: 0.21, blue: 0.17)
+            case .mutedLavender: return Color(red: 0.22, green: 0.19, blue: 0.30)
+            }
+        } else {
+            switch self {
+            case .oatCream:      return Color(red: 0.95, green: 0.91, blue: 0.85)
+            case .mistBlue:      return Color(red: 0.79, green: 0.86, blue: 0.92)
+            case .dustyRose:     return Color(red: 0.93, green: 0.82, blue: 0.84)
+            case .sageGreen:     return Color(red: 0.81, green: 0.88, blue: 0.82)
+            case .warmTaupe:     return Color(red: 0.90, green: 0.84, blue: 0.78)
+            case .mutedLavender: return Color(red: 0.86, green: 0.84, blue: 0.93)
+            }
+        }
+    }
+
+    /// 主文字颜色（针对液态玻璃背景优化对比度）
     func textColor(isDark: Bool) -> Color {
         isDark
-            ? Color(red: 0.93, green: 0.92, blue: 0.90)
-            : Color(red: 0.20, green: 0.20, blue: 0.22)
+            ? Color(red: 0.95, green: 0.95, blue: 0.96)
+            : Color(red: 0.14, green: 0.15, blue: 0.19)
     }
 
     /// 次级辅助文字 / 图标颜色
     func secondaryTextColor(isDark: Bool) -> Color {
         isDark
-            ? Color(red: 0.70, green: 0.70, blue: 0.72)
-            : Color(red: 0.42, green: 0.42, blue: 0.45)
+            ? Color(red: 0.75, green: 0.76, blue: 0.80)
+            : Color(red: 0.36, green: 0.38, blue: 0.44)
     }
 
     /// 强调色（用于光标、高亮按钮、吸附把手条指示点）

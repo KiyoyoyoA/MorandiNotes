@@ -35,7 +35,7 @@ final class FlashCapsuleWindowController: NSObject, NSWindowDelegate {
 
     static let orbContentSize = NSSize(width: 48, height: 48)
     static let orbPeekContentSize = NSSize(width: 66, height: 48)
-    static let pillContentSize = NSSize(width: 220, height: 48)
+    static let pillContentSize = NSSize(width: 230, height: 48)
     static let expandedContentSize = NSSize(width: 356, height: 184)
 
     /// 记录非录音态时的稳定锚点（左边缘 + 底边缘），保证展开/收回与录音结束时原点零偏移
@@ -550,13 +550,13 @@ private struct OrbInteractionArea: NSViewRepresentable {
     }
 }
 
-/// 胶囊内统一风格圆底图标按钮（自带悬停微高亮反馈与清晰指针，表意一目了然）
+/// 胶囊内液态玻璃极简图标按钮（常态纯净无圆底，悬停浮现轻透玻璃微光）
 private struct CapsuleIconButton: View {
     let systemName: String
     let iconSize: CGFloat
     let weight: Font.Weight
     let foreground: Color
-    let fillBase: Color
+    let isDark: Bool
     let helpText: String
     let action: () -> Void
 
@@ -566,11 +566,16 @@ private struct CapsuleIconButton: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: iconSize, weight: weight))
-                .foregroundStyle(isHovering ? foreground.opacity(1.0) : foreground.opacity(0.84))
+                .foregroundStyle(isHovering ? foreground.opacity(1.0) : foreground.opacity(0.78))
                 .frame(width: 26, height: 26)
                 .background(
-                    Circle().fill(fillBase.opacity(isHovering ? 0.14 : 0.07))
+                    Circle().fill(
+                        isHovering
+                            ? (isDark ? Color.white.opacity(0.14) : Color.white.opacity(0.46))
+                            : Color.clear
+                    )
                 )
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .onHover { hovering in
@@ -598,6 +603,7 @@ struct FlashCapsuleView: View {
     @State private var pulseScale: CGFloat = 1.0
     @State private var copiedToast = false
     @State private var isHoveringPeekExpand = false
+    @State private var isHoveringOrb = false
 
     private var isDark: Bool { colorScheme == .dark }
     private var isCapsuleActive: Bool {
@@ -639,10 +645,12 @@ struct FlashCapsuleView: View {
             ZStack(alignment: .leading) {
                 MorandiGlassBackground(
                     palette: .oatCream,
-                    opacityLevel: isDark ? 0.56 : 0.62,
+                    opacityLevel: isCapsuleActive ? (isDark ? 0.50 : 0.52) : (isDark ? 0.34 : 0.34),
                     cornerRadius: isCapsuleActive ? 22 : 24,
                     useCircularCornerStyle: !isCapsuleActive,
-                    showLightOuterHairline: true
+                    showLightOuterHairline: true,
+                    preset: isCapsuleActive ? .noteLuminous : .controlCapsule,
+                    interactiveGlass: !isCapsuleActive
                 )
 
                 if currentLayoutMode == .recording {
@@ -724,13 +732,20 @@ struct FlashCapsuleView: View {
                 .transition(.opacity)
             } else if currentLayoutMode == .pill {
                 HStack(spacing: 0) {
+                    // 极淡光学竖分割丝，温柔分隔左端纯玻璃麦克风区与文字操作区
+                    Rectangle()
+                        .fill(primaryText.opacity(isDark ? 0.14 : 0.10))
+                        .frame(width: 0.75, height: 20)
+                        .padding(.trailing, 10)
+                        .allowsHitTesting(false)
+
                     VStack(alignment: .leading, spacing: 1.5) {
                         Text(copiedToast ? "已复制 ✓" : "闪念胶囊")
                             .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(primaryText)
                             .lineLimit(1)
-                        Text("⌥Space")
-                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                        Text("⌥ Space")
+                            .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(secondaryText)
                             .lineLimit(1)
                     }
@@ -738,19 +753,20 @@ struct FlashCapsuleView: View {
 
                     Spacer(minLength: 4)
 
-                    HStack(spacing: 5) {
-                        // 新建便签（带加号的便签图标，一眼直懂）
+                    HStack(spacing: 2) {
+                        // 新建便签（带加号的便签图标，与右侧窗口控制留出轻微自然间距）
                         CapsuleIconButton(
                             systemName: "note.text.badge.plus",
                             iconSize: 12.5,
                             weight: .medium,
                             foreground: secondaryText,
-                            fillBase: primaryText,
+                            isDark: isDark,
                             helpText: "新建空白莫兰迪便签"
                         ) {
                             let note = store.createNote()
                             AppDelegate.shared?.openWindowForNote(note, makeKey: true)
                         }
+                        .padding(.trailing, 3)
 
                         // 收起为纯录音圆形（与悬停微探头的展开箭头严格镜像）
                         CapsuleIconButton(
@@ -758,7 +774,7 @@ struct FlashCapsuleView: View {
                             iconSize: 11,
                             weight: .semibold,
                             foreground: secondaryText,
-                            fillBase: primaryText,
+                            isDark: isDark,
                             helpText: "收起为录音圆形"
                         ) {
                             setCollapsed(true)
@@ -770,20 +786,20 @@ struct FlashCapsuleView: View {
                             iconSize: 10.5,
                             weight: .semibold,
                             foreground: secondaryText,
-                            fillBase: primaryText,
+                            isDark: isDark,
                             helpText: "隐藏闪念胶囊"
                         ) {
                             AppDelegate.shared?.toggleCapsuleVisibility()
                         }
                     }
                 }
-                .padding(.leading, 50)
-                .padding(.trailing, 10)
+                .padding(.leading, 48)
+                .padding(.trailing, 9)
                 .frame(width: FlashCapsuleWindowController.pillContentSize.width, height: 48)
                 .transition(.opacity)
             }
 
-            // 2) 左端 48×48 常驻录音圆钮（三种形态全程同一节点、同一坐标 (0,0)、同一尺寸 34×34，绝对静止零抖动）
+            // 2) 左端 48×48 常驻纯玻璃麦克风区（去掉突兀实色红圆点，常态纯净通透，悬停轻亮玻璃光晕）
             ZStack {
                 OrbInteractionArea(
                     isCollapsed: isCollapsed,
@@ -823,27 +839,29 @@ struct FlashCapsuleView: View {
                 )
 
                 ZStack {
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    accentColor,
-                                    MorandiPalette.mutedLavender.accentColor(isDark: isDark)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
+                    if isHoveringOrb {
+                        Circle()
+                            .fill(Color.white.opacity(isDark ? 0.14 : 0.48))
+                            .frame(width: 34, height: 34)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.white.opacity(isDark ? 0.24 : 0.80), lineWidth: 0.7)
                             )
-                        )
-                        .frame(width: 34, height: 34)
-                        .shadow(color: accentColor.opacity(isDark ? 0.24 : 0.14), radius: 3, y: 1)
+                            .transition(.opacity)
+                    }
 
                     Image(systemName: "mic.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .font(.system(size: 15.5, weight: .medium))
+                        .foregroundStyle(primaryText.opacity(isHoveringOrb ? 1.0 : 0.86))
                 }
                 .allowsHitTesting(false)
             }
             .frame(width: 48, height: 48)
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isHoveringOrb = hovering
+                }
+            }
             .help("轻点或长按录音（⌥Space）· 拖动移位")
         }
         .frame(width: visibleContentSize.width, height: 48, alignment: .leading)
@@ -925,7 +943,7 @@ struct FlashCapsuleView: View {
                     .animation(.linear(duration: 0.055), value: speech.waveformBars)
                 }
 
-                // 实时语音转文字内容区
+                // 实时语音转文字内容区（同心圆角 12pt，轻雾衬底）
                 ScrollView {
                     Text(speech.liveText.isEmpty ? "开始说话，文字会实时浮现…" : speech.liveText)
                         .font(.system(size: 13.5, design: .rounded))
@@ -933,8 +951,12 @@ struct FlashCapsuleView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(10)
                 }
-                .background(primaryText.opacity(isDark ? 0.08 : 0.05))
+                .background(Color.white.opacity(isDark ? 0.08 : 0.38))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(isDark ? 0.12 : 0.55), lineWidth: 0.65)
+                )
 
                 // 底部操作按钮
                 HStack(spacing: 8) {

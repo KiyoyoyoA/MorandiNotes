@@ -6,8 +6,12 @@
 
 # Build artifacts
 .build_tmp/
+build/
+dist/
 MorandiNotes.app/
 *.zip
+*.dmg
+SHA256SUMS.txt
 .build/
 .swiftpm/
 *.xcodeproj

@@ -42,7 +42,14 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
     }
     private var hasUserDraggedWhilePinned: Bool = false
 
-    private let panelSize = NSSize(width: 396, height: 572)
+    private let contentSize = NSSize(width: 396, height: 572)
+    static let shadowInset: CGFloat = 8
+    private var panelSize: NSSize {
+        NSSize(
+            width: contentSize.width + Self.shadowInset * 2,
+            height: contentSize.height + Self.shadowInset * 2
+        )
+    }
 
     init(
         store: NotesStore,
@@ -54,22 +61,28 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
         self.menuProvider = menuProvider
         self.viewModel = StatusPopoverViewModel(store: store, clipboard: clipboard)
 
+        let totalSize = NSSize(
+            width: contentSize.width + Self.shadowInset * 2,
+            height: contentSize.height + Self.shadowInset * 2
+        )
+
         let panel = StatusPopoverPanel(
-            contentRect: NSRect(origin: .zero, size: panelSize),
+            contentRect: NSRect(origin: .zero, size: totalSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        // 关掉 macOS 默认灰黑重阴影，改由视图内轻柔空气感阴影绘制并保留光学高光安全边
+        panel.hasShadow = false
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.worksWhenModal = true
         panel.collectionBehavior = [.moveToActiveSpace, .transient]
-        panel.minSize = panelSize
-        panel.maxSize = panelSize
+        panel.minSize = totalSize
+        panel.maxSize = totalSize
 
         self.panel = panel
         super.init()
@@ -317,13 +330,14 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
             ?? NSScreen.screens.first!
         let vf = screen.visibleFrame
 
-        let minX = vf.minX + 8
-        let maxX = vf.maxX - panelSize.width - 8
+        let pad = Self.shadowInset
+        let minX = vf.minX + 8 - pad
+        let maxX = vf.maxX - panelSize.width - 8 + pad
         let preferredX = buttonOnScreen.midX - panelSize.width / 2
         let x = min(max(minX, preferredX), max(minX, maxX))
 
-        let topEdge = min(buttonOnScreen.minY - 6, vf.maxY - 6)
-        let y = max(vf.minY + 8, topEdge - panelSize.height)
+        let topEdge = min(buttonOnScreen.minY - 6 + pad, vf.maxY - 6 + pad)
+        let y = max(vf.minY + 8 - pad, topEdge - panelSize.height)
 
         panel.setFrame(NSRect(x: x, y: y, width: panelSize.width, height: panelSize.height), display: true)
     }
@@ -1209,8 +1223,10 @@ struct StatusPopoverView: View {
         ZStack {
             MorandiGlassBackground(
                 palette: palette,
-                opacityLevel: isDark ? 0.56 : 0.62,
-                cornerRadius: 16
+                opacityLevel: isDark ? 0.39 : 0.40,
+                cornerRadius: 22,
+                showLightOuterHairline: true,
+                preset: .noteLuminous
             )
 
             VStack(spacing: 10) {
@@ -1224,10 +1240,10 @@ struct StatusPopoverView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 11)
+            .padding(.vertical, 12)
         }
         .frame(width: 396, height: 572)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(StatusPanelController.shadowInset)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: viewModel.translationResult != nil)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: viewModel.translationError != nil)
         .animation(.spring(response: 0.26, dampingFraction: 0.88), value: viewModel.isResultExpanded)
@@ -1357,16 +1373,19 @@ struct StatusPopoverView: View {
             .buttonStyle(.plain)
             .help(store.settings.capsuleVisible ? "隐藏闪念胶囊悬浮条" : "显示闪念胶囊悬浮条")
 
-            // 新建莫兰迪便签按钮
+            // 新建莫兰迪便签按钮（统一顶栏四枚图标线宽、明度与细描边）
             Button {
                 onRequestNewNote("", "", nil)
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(primaryText.opacity(0.85))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(secondaryText)
                     .frame(width: 25, height: 25)
                     .background(surfaceFill(strong: false))
                     .clipShape(Circle())
+                    .overlay(
+                        Circle().strokeBorder(hairlineBorderColor, lineWidth: 0.75)
+                    )
             }
             .buttonStyle(.plain)
             .help("新建莫兰迪便签")
@@ -1376,11 +1395,14 @@ struct StatusPopoverView: View {
                 onRequestMoreMenu(moreButtonFrame)
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(primaryText.opacity(0.85))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(secondaryText)
                     .frame(width: 25, height: 25)
                     .background(surfaceFill(strong: false))
                     .clipShape(Circle())
+                    .overlay(
+                        Circle().strokeBorder(hairlineBorderColor, lineWidth: 0.75)
+                    )
             }
             .buttonStyle(.plain)
             .help("更多便签功能与设置")
@@ -1552,8 +1574,8 @@ struct StatusPopoverView: View {
                 viewModel.swapLanguages()
             } label: {
                 Image(systemName: "arrow.left.arrow.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(viewModel.canSwapLanguages ? accentColor : secondaryText.opacity(0.38))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(viewModel.canSwapLanguages ? accentColor : secondaryText.opacity(0.55))
                     .frame(width: 20, height: 22)
             }
             .buttonStyle(.plain)
@@ -1696,17 +1718,17 @@ struct StatusPopoverView: View {
                 .buttonStyle(.plain)
                 .help(isSpeakingTarget ? "停止朗读" : "朗读译文")
 
-                // 存为便签：纯文字
+                // 存为便签：纯文字（克制次级胶囊，不抢主翻译按钮权重）
                 Button {
                     let noteBody = "\(result.sourceText)\n\n— 译文 —\n\(result.translatedText)"
                     onRequestNewNote("速译笔记", noteBody, .mistBlue)
                 } label: {
                     Text("存为便签")
                         .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(primaryText.opacity(0.86))
+                        .foregroundStyle(primaryText.opacity(0.82))
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3.5)
-                        .background(surfaceFill(strong: false))
+                        .background(primaryText.opacity(isDark ? 0.09 : 0.065))
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -1908,8 +1930,20 @@ struct StatusPopoverView: View {
                             )
                         }
                     }
-                    .padding(.vertical, 1)
+                    .padding(.top, 1)
+                    .padding(.bottom, 10)
                 }
+                .mask(
+                    VStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(
+                            colors: [.black, .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 16)
+                    }
+                )
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
@@ -1934,14 +1968,14 @@ struct StatusPopoverView: View {
 
     private func surfaceFill(strong: Bool) -> Color {
         if isDark {
-            return Color.white.opacity(strong ? 0.08 : 0.06)
+            return Color.white.opacity(strong ? 0.08 : 0.055)
         } else {
-            return Color.white.opacity(strong ? 0.52 : 0.36)
+            return Color.white.opacity(strong ? 0.44 : 0.30)
         }
     }
 
     private var hairlineBorderColor: Color {
-        Color.white.opacity(isDark ? 0.13 : 0.65)
+        Color.white.opacity(isDark ? 0.12 : 0.56)
     }
 }
 
@@ -1976,7 +2010,7 @@ private struct ClipboardEntryRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 6) {
-                HStack(alignment: .top, spacing: 9) {
+                HStack(alignment: .top, spacing: 11) {
                     leadingBadge
 
                     VStack(alignment: .leading, spacing: 2.5) {
@@ -2038,7 +2072,7 @@ private struct ClipboardEntryRow: View {
                 Button(action: onDelete) {
                     Image(systemName: "trash")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(isHoveringDelete ? roseAccent : secondaryText.opacity(isHovering ? 0.72 : 0.45))
+                        .foregroundStyle(isHoveringDelete ? roseAccent : secondaryText.opacity(isHovering ? 0.80 : 0.56))
                         .frame(width: 24, height: 24)
                         .background(
                             Circle().fill(
@@ -2102,13 +2136,13 @@ private struct ClipboardEntryRow: View {
                     .resizable()
                     .interpolation(.high)
                     .frame(width: 13, height: 13)
-                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 3.5, style: .continuous))
                     .background(
-                        RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                            .fill(isDark ? Color.black.opacity(0.55) : Color.white.opacity(0.92))
-                            .padding(-1)
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(isDark ? Color(white: 0.16, opacity: 0.88) : Color.white.opacity(0.78))
+                            .padding(-0.8)
                     )
-                    .offset(x: 3, y: 3)
+                    .offset(x: 2, y: 2)
             }
         }
         .padding(.top, 1)

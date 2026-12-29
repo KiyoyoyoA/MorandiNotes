@@ -57,7 +57,11 @@ final class ImagePreviewWindowController: NSObject, NSWindowDelegate {
         )
         p.isOpaque = false
         p.backgroundColor = .clear
-        p.hasShadow = true
+        if #available(macOS 26.0, *) {
+            p.hasShadow = false
+        } else {
+            p.hasShadow = true
+        }
         p.isFloatingPanel = true
         p.level = .floating
         p.hidesOnDeactivate = false
@@ -111,8 +115,10 @@ private struct ImagePreviewContentView: View {
         ZStack {
             MorandiGlassBackground(
                 palette: palette,
-                opacityLevel: isDark ? 0.72 : 0.76,
-                cornerRadius: 18
+                opacityLevel: isDark ? 0.56 : 0.58,
+                cornerRadius: 22,
+                showLightOuterHairline: true,
+                preset: .noteLuminous
             )
 
             VStack(spacing: 0) {
@@ -175,16 +181,14 @@ private struct ImagePreviewContentView: View {
                 }
                 .frame(height: 44)
 
-                Rectangle()
-                    .fill(primaryText.opacity(isDark ? 0.10 : 0.08))
-                    .frame(height: 0.8)
-
-                // 图片展示区
+                // 图片展示区（同心圆角 22pt - 10pt = 12pt）
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .padding(14)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
+                    .padding(.top, 2)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
